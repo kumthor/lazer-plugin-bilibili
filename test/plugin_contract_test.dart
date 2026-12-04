@@ -832,7 +832,7 @@ Future<Map<String, dynamic>> _handler(Map<String, dynamic> spec) async {
 final _manifest = PluginManifest.fromJson(const {
   'id': 'community.bilibili.music',
   'name': '哔哩哔哩',
-  'version': '0.6.1',
+  'version': '0.7.0',
   'provider': 'bilibili',
   'apiVersion': 1,
   // 与 src/manifest.json 逐项一致（T6#21 会断言；D12 曾是这里停在 v0.1.0）。
@@ -1036,7 +1036,9 @@ void seedFreshWords({
 ///
 /// 文件缺失时直接失败而不是造行 —— 造出来的短行会让这条门失去意义。
 void seedRealisticFreshWords() {
-  final capture = File('$_srcRoot/evidence/t16/fresh_rows_t16.json');
+  final capture = File(
+    '$_srcRoot/evidence/t16/fresh_rows_t16.json',
+  );
   expect(capture.existsSync(), isTrue,
       reason: '真站捕获缺失，预算门无从谈起：${capture.path}');
   final parsed = jsonDecode(capture.readAsStringSync()) as Map<String, dynamic>;
@@ -1052,7 +1054,50 @@ void seedRealisticFreshWords() {
   }
 }
 
+/// T18：keyword=playlist 深池。两页各 50 行、bvid 不重叠，去重后 100 候选。
+/// 字段形状沿用真站 search 行（typeid 130 音乐综合、无 videos/pid_v2）。
+List<Map<String, dynamic>> _playlistPage(int page) =>
+    List.generate(50, (i) {
+      final n = (page - 1) * 50 + i + 1;
+      return _freshRow(
+        'BVpl${n.toString().padLeft(4, '0')}',
+        word: 'playlist',
+        typeid: 130,
+        typename: '音乐综合',
+        duration: '50:24',
+        play: 1000 - n,
+        title: '【Playlist】歌单式长音频 $n',
+      );
+    });
+
+/// 注册 playlist 两页生成器。extra 可往指定页追加行（白名单反例、重复 bvid 等）。
+void seedPlaylist({List<Map<String, dynamic>> Function(int page)? extra}) {
+  _keyworded('playlist', (pn, ps) {
+    final base = _playlistPage(pn);
+    if (extra == null) return base;
+    final more = extra(pn);
+    return more.isEmpty ? base : [...base, ...more];
+  });
+}
+
+/// T18#09 预算门：把 evidence/t18/playlist_pool_capture.json 的 85 条真站行
+/// 按 ps=50 × 2 页原样喂进去（pool 已按 bvid 去重，这里只按页切分）。
+void seedRealisticPlaylist() {
+  final capture = File(
+    '$_srcRoot/evidence/t18/playlist_pool_capture.json',
+  );
+  expect(capture.existsSync(), isTrue,
+      reason: '真站深池捕获缺失，预算门无从谈起：${capture.path}');
+  final parsed = jsonDecode(capture.readAsStringSync()) as Map<String, dynamic>;
+  final pool = (parsed['pool'] as List).cast<Map<String, dynamic>>();
+  expect(pool.length, 85, reason: 'T18 深池捕获应为 85 候选');
+  expect(parsed['bytes'], 148203, reason: '两页解码字节数');
+  _keyworded('playlist', (pn, ps) =>
+      pn == 1 ? pool.sublist(0, 50) : pool.sublist(50));
+}
+
 void main() {
+
   late LuaPluginRuntime rt;
   late Directory dir;
 
@@ -2189,7 +2234,7 @@ void main() {
     _paged('popular', (pn, ps) => _singlePartHot(20), pastEnd: PastEnd.notPaged);
     _paged('ranking', (pn, ps) => _multiPartRank(2, videos: 1),
         pastEnd: PastEnd.notPaged);
-    seedFreshWords();
+    seedPlaylist();
     _resetCalls();
     final first = _list(await rt.invoke('albums', {'limit': 40, 'offset': 0}));
     expect(first, isNotEmpty);
@@ -2206,7 +2251,7 @@ void main() {
     final searchBefore = _callsOf('search');
     final feed = await rt.invoke('homeFeed') as Map;
     _expectNoError(feed);
-    expect(_callsOf('search') - searchBefore, 10, reason: '首页读十词，albums() 一条都不读');
+    expect(_callsOf('search') - searchBefore, 2, reason: '首页读 playlist 两页，albums() 一条都不读');
     expect(_callsOf('ranking') - rankingAfterFirst, 0,
         reason: '首页不读榜单；albums() 的 wide 已在 TTL 内也不该被它重取');
     final homeAlbums = _list(feed['albums']);
@@ -2221,7 +2266,7 @@ void main() {
     expect(_list(feed2['albums']).length, homeAlbums.length,
         reason: '第二次 homeFeed 必须命中同一份缓存');
     expect(_callsOf('search') - searchAfterFeed, 0,
-        reason: '首页货架自己有 20 分钟缓存，十词不得重发');
+        reason: '深池在 TTL 内复用，两页不得重发');
     final shelf2 = _list(await rt.invoke('albums', {'limit': 40, 'offset': 0}));
     expect(shelf2.length, first.length, reason: '第二次 albums 必须命中同一份缓存');
     expect(_callsOf('view'), viewAfterFeed, reason: '两次复查都不得新增 view');
@@ -3009,6 +3054,7 @@ void main() {
     //
     // popular 已在上一段被 albums() 读过，20 分钟缓存仍在，所以这里允许
     // 0 次（命中缓存）或 1 次（未命中）；关键是它不再被首页的货架路径驱动。
+    seedPlaylist();
     final popularBefore = _callsOf('popular');
     _resetCalls();
     final feed = await rt.invoke('homeFeed') as Map;
@@ -3018,7 +3064,7 @@ void main() {
         reason: 'popular 已在 TTL 内（上面 albums() 读过），首页不得重取');
     expect(popularBefore, greaterThan(0), reason: '前置条件：上面确实读过 popular');
     expect(_callsOf('view'), 0, reason: '首页货架不补 view');
-    expect(_callsOf('search'), 10, reason: '首页读十词');
+    expect(_callsOf('search'), 2, reason: '首页读 playlist 两页');
     expect(_list(feed['albums']).map((e) => (e as Map)['id']).toList(),
         isNot(shelf.map((e) => (e as Map)['id']).toList()),
         reason: 'albums() 与 homeFeed 是两套候选集，内容不得相同');
@@ -3403,8 +3449,8 @@ void main() {
     final searchBefore = _callsOf('search');
     final feed = await rt.invoke('homeFeed') as Map;
     _expectNoError(feed);
-    expect(_callsOf('search') - searchBefore, 10,
-        reason: '首页自己读十词，不复用 albums() 的结果');
+    expect(_callsOf('search') - searchBefore, 2,
+        reason: '首页自己读 playlist 两页，不复用 albums() 的结果');
     expect(_list(feed['albums']).map((e) => (e as Map)['id']).toList(),
         isNot(shelf.map((e) => (e as Map)['id']).toList()),
         reason: '两套候选集内容不同');
@@ -3454,47 +3500,30 @@ void main() {
     expect(error['httpStatus'], 429, reason: '-412 归为限流');
   });
 
-  // ---- T15: 首页「为你推荐的新发行」换源 ----
+  // ---- T18 (v0.7.0): 首页「为你推荐的新发行」换源为 playlist 歌单式长视频 ----
   //
-  // 缺陷：`homeFeed.albums` 曾是「音乐榜」的同义词。实测 rid=3 的 97 行
-  // `pubdate` 中位 603 天、<24h 为 0/97（evidence/t15/probe_base_age.log），
-  // 而 `popular` 音乐区 0/20 —— 所以要修的不是排序，是源。
-  //
-  // 新源 `search?order=pubdate` 的实测性质（evidence/t15/probe_search_window.log）：
-  // 翻页有效（p1∩p2=0/30）、`page_size` 上限 50、行内**没有** `videos`/`pid_v2`。
+  // 缺陷：T15–T17 的十词三通道机器按 pubdate 找「新内容」，而用户要的是歌单。
+  // 关键词 playlist 的综合序搜出的正是歌单式长音频（时长中位 50.4 min），
+  // 且综合序天然不追新（evidence/t18/probe_playlist_keyword.log）。
+  // 用户追加「不能只按排序，那样每次点开都是一样的东西」，所以改为深候选池
+  // + 每次随机抽 16（evidence/t18/probe_playlist_pool.log）。
 
-  test('T16#01 the shelf is 8 asmr + 6 long + 2 short in a fixed pattern',
-      () async {
-    // 用户 2026-11-24 的比例：ASMR 拿一半，长内容次之，短内容最少。
-    // 断言的是**位置**，不只是计数 —— 计数能对上而顺序难看是很容易的事。
-    seedFreshWords();
+  test('T18#01 the shelf is 16 playlist rows from the keyword source', () async {
+    seedPlaylist();
+    _paged('popular', (pn, ps) => _singlePartHot(4), pastEnd: PastEnd.notPaged);
+    _paged('ranking', (pn, ps) => <Map<String, dynamic>>[], pastEnd: PastEnd.notPaged);
     final feed = await rt.invoke('homeFeed') as Map;
     _expectNoError(feed);
     final albums = _list(feed['albums']).cast<Map>();
     expect(albums.length, 16, reason: '固定 16 格');
-    final ids = [for (final a in albums) '${a['id']}'];
-    final asmr = ids.where((id) => id.startsWith('BVA')).length;
-    final longs = ids.where((id) => id.startsWith('BVL')).length;
-    final shorts = ids.where((id) => id.startsWith('BVS')).length;
-    expect(asmr, 8, reason: 'ASMR 占一半，实际 $asmr / 16');
-    expect(longs, 6, reason: '长内容 6 格，实际 $longs');
-    expect(shorts, 2, reason: '短内容 2 格，实际 $shorts');
-    // 模式 asmr,asmr,long,asmr,long,asmr,long,short ×2
-    const pattern = ['A', 'A', 'L', 'A', 'L', 'A', 'L', 'S'];
-    for (var slot = 0; slot < 16; slot++) {
-      final want = pattern[slot % 8];
-      final got = ids[slot].startsWith('BVA')
-          ? 'A'
-          : ids[slot].startsWith('BVL')
-              ? 'L'
-              : 'S';
-      expect(got, want, reason: '第 ${slot + 1} 格应为 $want，实际 $got（${ids[slot]}）');
-    }
+    expect(albums.every((a) => '${a['id']}'.startsWith('BVpl')), isTrue,
+        reason: '整架都来自 keyword=playlist 源');
+    expect(albums.map((a) => a['id']).toSet().length, 16, reason: '16 格互不重复');
   });
 
-  test('T16#02 every shelf album id is a bare bvid', () async {
-    // T13#03 锁 `albumId == bvid`：带 `:cid` 会让专辑入口失效。
-    seedFreshWords();
+  test('T18#02 every shelf album id is a bare bvid', () async {
+    // T13#03 锁 albumId == bvid：带 :cid 会让专辑入口失效。
+    seedPlaylist();
     final feed = await rt.invoke('homeFeed') as Map;
     _expectNoError(feed);
     final albums = _list(feed['albums']).cast<Map>();
@@ -3503,541 +3532,169 @@ void main() {
     expect(albums.every((a) => '${a['id']}'.startsWith('BV')), isTrue);
   });
 
-  test('T16#03 the second line names the channel, not the wire zone',
-      () async {
-    seedFreshWords();
+  test('T18#03 the second line is zone-duration or zone alone', () async {
+    // 池恰好 16 条（含 1 条超 24h），随机抽 16 时必然全入样，标签才可断言。
+    _keyworded('playlist', (pn, ps) => pn == 1
+        ? [
+            ...List.generate(15, (i) => _freshRow(
+                  'BVpl${(i + 1).toString().padLeft(4, '0')}',
+                  word: 'playlist', typeid: 130, typename: '音乐综合',
+                  duration: '50:24', play: 100 - i,
+                )),
+            _freshRow('BVgiant0001', word: 'playlist', typeid: 130,
+                typename: '音乐综合', duration: '14018:40', title: '超长歌单'),
+          ]
+        : <Map<String, dynamic>>[]);
     final feed = await rt.invoke('homeFeed') as Map;
     _expectNoError(feed);
     final albums = _list(feed['albums']).cast<Map>();
+    expect(albums.length, 16);
     for (final album in albums) {
       final artists = _list(album['artists']).cast<Map>();
       expect(artists.length, 1, reason: '卡片第二行只有一个标签');
       final name = '${artists.first['name']}';
-      expect(name.contains(' · '), isTrue,
-          reason: '标识必须是「分区 · 时长」，实际是 "$name"');
+      expect(name.contains(' · ') || RegExp(r'^[一-龥A-Za-z]+$').hasMatch(name),
+          isTrue, reason: '要么「分区 · 时长」，要么只有分区（超 24h），实际 "$name"');
     }
-    final labels = [
-      for (final a in albums) '${(_list(a['artists']).first as Map)['name']}'
-    ];
-    // ASMR 通道的行写**选中它的那个词**，与线上分区无关。种子 fixture 的
-    // ASMR 行标题是「<词> n」，三个词分别是 ASMR / 助眠 / 白噪音，所以标签
-    // 也必须是这三个之一 —— 既不是 `日常`（线上分区），也不是扁平的 `ASMR`
-    // （那会把 助眠/白噪音 掩盖掉，见 T17#01）。
-    const asmrLabels = {'ASMR', '助眠', '白噪音', '哄睡', '环境音', '睡眠'};
-    final asmrSlots = [0, 1, 3, 5, 8, 9, 11, 13];
-    for (final slot in asmrSlots) {
-      final head = labels[slot].split(' · ').first;
-      expect(asmrLabels.contains(head), isTrue,
-          reason: '第 ${slot + 1} 格是 ASMR 槽，标签必须是具体的 ASMR 词，实际 "${labels[slot]}"');
-      expect(labels[slot], endsWith(' · 40:00'),
-          reason: '第 ${slot + 1} 格的时长照常印出来，实际 "${labels[slot]}"');
-    }
-    final otherSlots = [2, 4, 6, 7, 10, 12, 14, 15];
-    for (final slot in otherSlots) {
-      final head = labels[slot].split(' · ').first;
-      expect(asmrLabels.contains(head), isFalse,
-          reason: '第 ${slot + 1} 格不是 ASMR 槽，实际 "${labels[slot]}"');
-    }
-    expect(labels.any((l) => l.startsWith('日常')), isFalse,
-        reason: '这一架上不该出现「日常 · …」：$labels');
-    // ASMR 槽之间不该全是同一个词 —— 三个词各占一席才说明标签是逐行判的。
-    final asmrHeads = {for (final slot in asmrSlots) labels[slot].split(' · ').first};
-    expect(asmrHeads.length, 3,
-        reason: 'ASMR 槽应当同时出现 ASMR / 助眠 / 白噪音 三种标签，实际 $asmrHeads');
-    // 长通道保留真实分区名，短通道也是。
-    expect(labels.any((l) => l == '人文历史 · 55:00'), isTrue,
-        reason: '长内容仍要显示自己的分区名与时长：$labels');
-    expect(labels.any((l) => l == '翻唱 · 3:00'), isTrue,
-        reason: '秒级时长必须是 m:ss，不是 180s：$labels');
+    final giant = albums.firstWhere((a) => '${a['id']}' == 'BVgiant0001');
+    expect('${(_list(giant['artists']).first as Map)['name']}', '音乐综合',
+        reason: '超 24h 只显示分区名，不印时长');
   });
 
-  test('T16#04 校园学习 (208) never reaches the shelf', () async {
-    // 用户明确要求去掉校园学习。208 出白名单后，任何词返回它都必须被丢掉 ——
-    // 包括长通道的词。这条是 T16 的验收核心之一。
-    for (final word in const [
-      'ASMR', '助眠', '白噪音',
-      '有声书', '文学朗读', '听书', '讲座',
-      '鬼畜', '歌切', '纯音乐',
-    ]) {
-      _keyworded(word, (pn, ps) => List.generate(20, (i) => _freshRow(
-            'BVschool${word.hashCode.abs() % 1000}'
-            '${(i + 1).toString().padLeft(3, '0')}',
-            word: word, typeid: 208, typename: '校园学习',
-            duration: '50:00', play: 1000 - i,
-          )));
-    }
-    _paged('popular', (pn, ps) => _singlePartHot(3), pastEnd: PastEnd.notPaged);
-    _paged('ranking', (pn, ps) => <Map<String, dynamic>>[], pastEnd: PastEnd.notPaged);
+  test('T18#04 whitelist-outside typeids never reach the shelf', () async {
+    // 白名单只有音乐分区：21 日常 / 208 校园学习 必须被拒。
+    // 构造只有 16 条白名单行的池，使输出必为这 16 条 —— 噪声若漏过必被发现。
+    _keyworded('playlist', (pn, ps) => pn == 1
+        ? [
+            ...List.generate(16, (i) => _freshRow(
+                  'BVok${(i + 1).toString().padLeft(4, '0')}',
+                  word: 'playlist', typeid: 130, typename: '音乐综合',
+                  duration: '50:00', play: 100 - i,
+                )),
+            _freshRow('BVnoise208', word: 'playlist', typeid: 208,
+                typename: '校园学习', duration: '50:00', play: 9999),
+            _freshRow('BVnoise21', word: 'playlist', typeid: 21,
+                typename: '日常', duration: '50:00', play: 9998),
+          ]
+        : <Map<String, dynamic>>[]);
     final feed = await rt.invoke('homeFeed') as Map;
     _expectNoError(feed);
-    final albums = _list(feed['albums']).cast<Map>();
-    expect(albums.any((a) => '${a['id']}'.startsWith('BVschool')), isFalse,
-        reason: '208 一条都不能上架');
-    expect(albums, isNotEmpty, reason: '全被过滤时退回旧候选集，不能是空架');
+    final ids = _list(feed['albums']).cast<Map>().map((a) => '${a['id']}').toSet();
+    expect(ids.length, 16, reason: '16 条白名单候选全部上架');
+    expect(ids.contains('BVnoise208'), isFalse, reason: '208 校园学习一条都不能上');
+    expect(ids.contains('BVnoise21'), isFalse, reason: '21 日常一条都不能上');
+    expect(ids.every((id) => id.startsWith('BVok')), isTrue, reason: '架上只有白名单行');
   });
 
-  test('T16#05 the ten-word real capture still answers (budget gate)', () async {
-    // 十词 ps=30 的真站行：300 行 / 465,598 B，加 popular 33,182 B 后
-    // 498,780 B，是 T15 出货版（313,859 B）的 1.59x、换源前（206,027 B）的
-    // 2.42x。解码量涨了这么多仍未 408，唯一原因是过滤发生在**映射之前**
-    // （T9/R25 的墙量的是被映射的行数，而这里只映射 16 行）。
-    //
-    // 这条红了就说明墙回来了：处理办法是减词或退回 ps=20，不是调预算。
-    seedRealisticFreshWords();
+  test('T18#05 requests carry keyword=playlist and no order=pubdate', () async {
+    seedPlaylist();
+    _resetCalls();
+    final feed = await rt.invoke('homeFeed') as Map;
+    _expectNoError(feed);
+    final searchUrls = _requestUrls.where((u) => u.contains('/wbi/search/type')).toList();
+    expect(searchUrls.length, 2, reason: '单词两页，不按十词');
+    for (final url in searchUrls) {
+      final uri = Uri.parse(url);
+      expect(uri.queryParameters['keyword'], 'playlist', reason: 'keyword 恒为 playlist');
+      expect(uri.queryParameters['order'], isNull,
+          reason: '综合序不传 order；pubdate 是 T15–T17 的旧机制');
+      expect(uri.queryParameters['page_size'], '50', reason: '深池 ps=50');
+    }
+    expect(_callsOf('ranking'), 0, reason: '首页不读榜单');
+    expect(_callsOf('view'), 0, reason: '搜索行没有 videos，不补 view');
+  });
+
+  test('T18#06 consecutive draws switch batches from the same cached pool', () async {
+    seedPlaylist();
+    final first = await rt.invoke('homeFeed') as Map;
+    _expectNoError(first);
+    final firstIds = _list(first['albums']).cast<Map>().map((a) => '${a['id']}').toSet();
+    final searchAfterFirst = _callsOf('search');
+    final second = await rt.invoke('homeFeed') as Map;
+    _expectNoError(second);
+    final secondIds = _list(second['albums']).cast<Map>().map((a) => '${a['id']}').toSet();
+    expect(_callsOf('search') - searchAfterFirst, 0,
+        reason: '池在 TTL 内复用，第二次不得重取两页');
+    expect(secondIds.length, 16, reason: '池 >= 16 时恒返回 16 条');
+    expect(firstIds.length, 16);
+    expect(secondIds, isNot(firstIds),
+        reason: '同一池连续两次抽出的 16 条必须换批（否则就是固定前 16）');
+    final validIds = <String>{
+      ..._playlistPage(1).map((r) => r['bvid'] as String),
+      ..._playlistPage(2).map((r) => r['bvid'] as String),
+    };
+    expect(secondIds.every((id) => validIds.contains(id)), isTrue,
+        reason: '抽出的每一条都必须属于池白名单成员');
+  });
+
+  test('T18#07 duplicate bvid in the pool yields no duplicate slot', () async {
+    seedPlaylist(extra: (page) => page == 2
+        ? [
+            // 与 page1 的第一条同 bvid：去重后仍只有 100 个候选。
+            _freshRow('BVpl0001', word: 'playlist', typeid: 130,
+                typename: '音乐综合', duration: '50:24'),
+          ]
+        : <Map<String, dynamic>>[]);
+    final feed = await rt.invoke('homeFeed') as Map;
+    _expectNoError(feed);
+    final ids = _list(feed['albums']).cast<Map>().map((a) => '${a['id']}').toList();
+    expect(ids.length, 16);
+    expect(ids.toSet().length, ids.length, reason: '重复 bvid 不得占两格');
+  });
+
+  test('T18#08 a failed playlist search degrades to the browse shelf', () async {
+    _keywordError('playlist', -412);
+    // 降级路径读 album_rows()：显式给带 pid_v2 的 popular 行，保证架子非空。
+    _paged('popular', (pn, ps) => _singlePartHot(4), pastEnd: PastEnd.notPaged);
+    _paged('ranking', (pn, ps) => <Map<String, dynamic>>[], pastEnd: PastEnd.notPaged);
+    final first = await rt.invoke('homeFeed') as Map;
+    _expectNoError(first);
+    final albums = _list(first['albums']).cast<Map>();
+    expect(albums, isNotEmpty, reason: '源失败时架子不能空，也不能抛错');
+    expect(albums.map((a) => a['id']).toList(),
+        List.generate(4, (i) => 'BVhot${(i + 1).toString().padLeft(5, '0')}'),
+        reason: '退回 popular+chart 候选集');
+    // 降级结果不写缓存：下次打开重试 playlist 源。
+    _keywordErrors.remove('playlist');
+    seedPlaylist();
+    final before = _callsOf('search');
+    final second = await rt.invoke('homeFeed') as Map;
+    _expectNoError(second);
+    expect(_callsOf('search') - before, 2, reason: '降级结果不得占住货架缓存');
+    expect(_list(second['albums']).length, 16, reason: '重试成功后回到 playlist 源');
+  });
+
+  test('T18#09 the 85-row real capture still answers (budget gate)', () async {
+    // 深池 148,203 B 是 T16 十词 465,598 B 的 0.32×，只映射 16 行。
+    // 这条红了就是墙回来了：减映射行数或降 ps/页数，不动预算。
+    seedRealisticPlaylist();
     _paged('popular', (pn, ps) => _singlePartHot(20), pastEnd: PastEnd.notPaged);
     final feed = await rt.invoke('homeFeed') as Map;
     _expectNoError(feed);
     final albums = _list(feed['albums']).cast<Map>();
     expect(albums.length, 16,
-        reason: '真站行也必须产出 16 格 —— 408 会在这里变成 {error}');
+        reason: '真站深池必须产出 16 格 —— 408 会在这里变成 {error}');
     expect(_list(feed['featuredSongs']).length, 20, reason: 'popular 桶照常');
     for (final album in albums) {
       final label = '${(_list(album['artists']).first as Map)['name']}';
       expect(label.isNotEmpty, isTrue);
-      expect(label.contains(' · ') || RegExp(r'^[\u4e00-\u9fa5A-Za-z]+$').hasMatch(label),
-          isTrue,
-          reason: '要么「分区 · 时长」，要么只有分区（超 24h 时），实际 "$label"');
     }
   });
 
-  test('T16#06 a tid-21 row without an ASMR token never reaches the shelf',
-      () async {
-    // 21 日常 是最大的干扰源。ASMR 通道放它进来有两个条件，必须分别证明：
-    //
-    //   (a) 词本身是 ASMR 词 —— 长/短词搜到的 21 行一律不收
-    //   (b) 行的标题或标签自报 asmr/助眠/白噪音 —— ASMR 词搜到的 21 行也要
-    //       有标记才收
-    //
-    // 三个前缀各测一个方向。`BVnaked` 是**唯一能测到 (b) 的那一条**：它来自
-    // ASMR 词（所以 (a) 过）、落在 21（所以 known 过），只有标记能拦住它。
-    // 第一版只写了 BVplain 与 BVtoken，负向控制 N1（去掉标记门）时全绿 ——
-    // 因为 BVplain 是被 (a) 拦的，不是被 (b) 拦的。缺口补在这里。
-    for (final word in const ['有声书', '文学朗读', '听书', '讲座']) {
-      _keyworded(word, (pn, ps) => List.generate(20, (i) => _freshRow(
-            'BVplain${word.hashCode.abs() % 1000}'
-            '${(i + 1).toString().padLeft(3, '0')}',
-            word: word, typeid: 21, typename: '日常', duration: '40:00',
-            title: '${word}vlog ${i + 1}',
-          )));
-    }
-    for (final word in const ['ASMR', '助眠', '白噪音']) {
-      _keyworded(word, (pn, ps) => List.generate(20, (i) => _freshRow(
-            'BVtoken${word.hashCode.abs() % 1000}'
-            '${(i + 1).toString().padLeft(3, '0')}',
-            word: word, typeid: 21, typename: '日常', duration: '40:00',
-          )));
-    }
-    // ASMR 词、tid 21、标题里**故意不含**任何标记词（默认标题会带 keyword，
-    // 所以必须显式覆盖）。
-    _keyworded('ASMR', (pn, ps) => <Map<String, dynamic>>[
-          ...List.generate(10, (i) => _freshRow(
-                'BVnaked${(i + 1).toString().padLeft(3, '0')}',
-                word: 'ASMR', typeid: 21, typename: '日常', duration: '40:00',
-                play: 900 - i, title: '随手拍的置物架 ${i + 1}',
-              )),
-          ...List.generate(20, (i) => _freshRow(
-                'BVtoken${'ASMR'.hashCode.abs() % 1000}'
-                '${(i + 1).toString().padLeft(3, '0')}',
-                word: 'ASMR', typeid: 21, typename: '日常', duration: '40:00',
-              )),
-        ]);
-    for (final word in const ['鬼畜', '歌切', '纯音乐']) {
-      _keyworded(word, (pn, ps) => <Map<String, dynamic>>[]);
-    }
-    final feed = await rt.invoke('homeFeed') as Map;
-    _expectNoError(feed);
-    final albums = _list(feed['albums']).cast<Map>();
-    expect(albums.any((a) => '${a['id']}'.startsWith('BVplain')), isFalse,
-        reason: '长词的 21 行：词不是 ASMR 词，一条都不能上架');
-    expect(albums.any((a) => '${a['id']}'.startsWith('BVnaked')), isFalse,
-        reason: 'ASMR 词的 21 行但没有标记 —— 只有标记门能拦住它，'
-            '它出现说明标记门失效了');
-    expect(albums.any((a) => '${a['id']}'.startsWith('BVtoken')), isTrue,
-        reason: 'ASMR 词的 21 行带标记，必须上架');
-  });
-
-  test('T16#07 an ASMR word\'s row in a real zone lands in the ASMR channel',
-      () async {
-    // 实测的跨界样本：助眠 → 228 人文历史 x2、130 音乐综合 x1
-    // （evidence/t16/probe_final_vocab.log）。它们自报助眠，所以是 ASMR 内容，
-    // 不该拿一个 ASMR 词去填长/短格。
-    for (final word in const ['ASMR', '白噪音']) {
-      _keyworded(word, (pn, ps) => <Map<String, dynamic>>[]);
-    }
-    _keyworded('助眠', (pn, ps) => List.generate(8, (i) => _freshRow(
-          'BVcross${(i + 1).toString().padLeft(3, '0')}',
-          word: '助眠', typeid: 228, typename: '人文历史', duration: '55:00',
-          title: '【助眠】睡前朗读 ${i + 1}',
-        )));
-    for (final word in const ['有声书', '文学朗读', '听书', '讲座']) {
-      _keyworded(word, (pn, ps) => <Map<String, dynamic>>[]);
-    }
-    for (final word in const ['鬼畜', '歌切', '纯音乐']) {
-      _keyworded(word, (pn, ps) => <Map<String, dynamic>>[]);
-    }
-    final feed = await rt.invoke('homeFeed') as Map;
-    _expectNoError(feed);
-    final albums = _list(feed['albums']).cast<Map>();
-    expect(albums.length, 8, reason: '只有 8 条候选，不得重复填充');
-    expect(albums.first['id'], startsWith('BVcross'));
-    // ASMR 通道的行写选它的那个词（这里标题是「【助眠】…」），不是线上分区
-    // 228/人文历史。线上分区在真机上会和长通道的行撞标签（evidence/t16/
-    // R1_live_channels.log 里 音乐综合 同时属于 ASMR 与短通道），卡片又是宿主
-    // 留给插件的唯一通道信号，所以它必须写 ASMR 系的名字而不是分区名。
-    final label = '${(_list(albums.first['artists']).first as Map)['name']}';
-    expect(label, '助眠 · 55:00',
-        reason: 'ASMR 通道的行要写选中它的词，实际 "$label"');
-    expect(label.contains('人文历史'), isFalse,
-        reason: '线上分区不得出现在 ASMR 槽的标签里，实际 "$label"');
-  });
-
-  test('T16#08 a missing ASMR pool degrades to long, not to 鬼畜', () async {
-    // 三通道的降级顺序是 asmr → long → short。ASMR 全死时，8 个 asmr 格必须
-    // 用长内容补，不能拿鬼畜去填 —— 权重顺序是有语义的。
-    for (final word in const ['ASMR', '助眠', '白噪音']) {
-      _keyworded(word, (pn, ps) => <Map<String, dynamic>>[]);
-    }
-    for (final word in const ['有声书', '文学朗读', '听书', '讲座']) {
-      _keyworded(word, (pn, ps) => List.generate(20, (i) => _freshRow(
-            'BVL${word.hashCode.abs() % 1000}'
-            '${(i + 1).toString().padLeft(3, '0')}',
-            word: word, typeid: 228, typename: '人文历史', duration: '55:00',
-            play: 100 - i,
-          )));
-    }
-    for (final word in const ['鬼畜', '歌切', '纯音乐']) {
-      _keyworded(word, (pn, ps) => List.generate(20, (i) => _freshRow(
-            'BVS${word.hashCode.abs() % 1000}'
-            '${(i + 1).toString().padLeft(3, '0')}',
-            word: word, typeid: 31, typename: '翻唱', duration: '3:00',
-            play: 100 - i,
-          )));
-    }
-    final feed = await rt.invoke('homeFeed') as Map;
-    _expectNoError(feed);
-    final albums = _list(feed['albums']).cast<Map>();
-    expect(albums.length, 16, reason: '16 格必须填满');
-    final ids = [for (final a in albums) '${a['id']}'];
-    expect(ids.map((id) => id.startsWith('BVS')).where((x) => x).length, 2,
-        reason: '只有 2 个 short 槽，ASMR 死了不得让鬼畜占满');
-    expect(ids.toSet().length, 16, reason: '不得循环补同一条');
-  });
-
-  test('T16#09 inside a channel the highest play+like*10 comes first', () async {
-    // fixture 形状：第 n 条的 play=(20-n)*10、like=(n-1)*15。
-    //   n=1  -> play=190, like=0   -> 总分 190    <- 单看 play 是第 1
-    //   n=20 -> play=0,   like=285 -> 总分 2850   <- 单看 like/总分是第 1
-    // 两个公式的顺序**相反**，所以这条断言能区分它们（N4 就是靠它变红的）。
-    seedFreshWords();
-    final feed = await rt.invoke('homeFeed') as Map;
-    _expectNoError(feed);
-    final albums = _list(feed['albums']).cast<Map>();
-    expect(albums.first['id'], endsWith('020'),
-        reason: 'ASMR 通道第一条必须是 play+like*10 最高的那条，实际 ${albums.first['id']}');
-    // 长通道第一个位置是第 3 格。
-    expect(albums[2]['id'], endsWith('020'),
-        reason: '长通道第一格同理，实际 ${albums[2]['id']}');
-    expect(albums.any((a) => '${a['id']}'.endsWith('001')), isFalse,
-        reason: 'play 最高但总分最低的行不得上架 —— 它出现说明公式退化成单 play');
-  });
-
-  test('T16#10 one dead word keeps the other nine and does not cache',
-      () async {
-    seedFreshWords();
-    _keywordError('讲座', -412);
+  test('T18#10 account switch clears the playlist pool cache', () async {
+    // 宿主 rotateSession + 插件 store.reset() 互补（§1.1）：登出后池必须重取，
+    // 不能把上一账号会话下取到的深池继续端上来。
+    seedPlaylist();
     final first = await rt.invoke('homeFeed') as Map;
     _expectNoError(first);
-    final albums = _list(first['albums']).cast<Map>();
-    expect(albums.length, 16, reason: '一个词失败，其余九个词仍要填满架子');
-    expect(albums.any((a) => '${a['id']}'.contains('讲座')), isFalse);
-    _keywordErrors.remove('讲座');
-    final searchBefore = _callsOf('search');
+    expect(_callsOf('search'), 2, reason: '首次取两页');
+    await rt.invoke('logout');
+    final before = _callsOf('search');
     final second = await rt.invoke('homeFeed') as Map;
     _expectNoError(second);
-    expect(_callsOf('search') - searchBefore, greaterThan(0),
-        reason: '降级结果不得占住 20 分钟货架缓存，必须重试');
+    expect(_callsOf('search') - before, 2,
+        reason: 'logout 触发 store.reset()，池缓存被清，必须重新取两页');
     expect(_list(second['albums']).length, 16);
-  });
-
-  test('T16#11 all ten words dead falls back to popular, shelf stays non-empty',
-      () async {
-    seedFreshWords();
-    for (final word in const [
-      'ASMR', '助眠', '白噪音',
-      '有声书', '文学朗读', '听书', '讲座',
-      '鬼畜', '歌切', '纯音乐',
-    ]) {
-      _keywordError(word, -412);
-    }
-    _paged('popular', (pn, ps) => _singlePartHot(4), pastEnd: PastEnd.notPaged);
-    _paged('ranking', (pn, ps) => <Map<String, dynamic>>[], pastEnd: PastEnd.notPaged);
-    final feed = await rt.invoke('homeFeed') as Map;
-    _expectNoError(feed);
-    final albums = _list(feed['albums']).cast<Map>();
-    expect(albums, isNotEmpty, reason: '十词全挂时必须退回旧候选集，不得抛错也不得空架');
-    expect(albums.map((a) => a['id']).toList(),
-        ['BVhot00001', 'BVhot00002', 'BVhot00003', 'BVhot00004']);
-  });
-
-  test('T16#12 a duration past 24h drops the time and keeps the zone', () async {
-    // 7/120 实测行超过 24h，最长 14018:40 = 841120s（9.7 天），全是连载小说/
-    // 直播回放（evidence/t15/T00-duration-anomaly.log）。它们照样上架，只是
-    // 不印时长。
-    //
-    // 注意 B 站 duration 的格式：`MM:SS`，分钟可以超过 60。所以 `233:38` 是
-    // 3.9 HOURS，不是 233 小时 —— 判超限必须按累加后的秒数，不能按冒号前的
-    // 数字猜。
-    //
-    // 其余词都被钉成空页，这样两条 fixture 行必然占据长通道的第 1、2 位
-    // （否则它们会被同通道 20 条 55 分钟行按热度挤出 6 格）。
-    for (final word in const ['ASMR', '助眠', '白噪音', '鬼畜', '歌切', '纯音乐']) {
-      _keyworded(word, (pn, ps) => <Map<String, dynamic>>[]);
-    }
-    for (final word in const ['文学朗读', '听书', '讲座']) {
-      _keyworded(word, (pn, ps) => <Map<String, dynamic>>[]);
-    }
-    _keyworded('有声书', (pn, ps) => <Map<String, dynamic>>[
-          _freshRow('BVlong00001', word: '有声书', typeid: 228,
-              typename: '人文历史', duration: '14018:40', play: 500),
-          _freshRow('BVlong00002', word: '有声书', typeid: 195,
-              typename: '动态漫.广播剧', duration: '55:00', play: 400),
-        ]);
-    final feed = await rt.invoke('homeFeed') as Map;
-    _expectNoError(feed);
-    final albums = _list(feed['albums']).cast<Map>();
-    final giant = albums.firstWhere((a) => a['id'] == 'BVlong00001');
-    final label = '${(_list(giant['artists']).first as Map)['name']}';
-    expect(label, '人文历史',
-        reason: '超 24h 只显示分区名，不显示 233.6h —— 实际 "$label"');
-    final normal = albums.firstWhere((a) => a['id'] == 'BVlong00002');
-    expect('${(_list(normal['artists']).first as Map)['name']}',
-        '动态漫.广播剧 · 55:00',
-        reason: '正常长内容仍要显示时长');
-    expect(233 * 60 + 38, 14018, reason: '233:38 = 3.9 小时，低于 24h 上限');
-    expect(14018 * 60 + 40, 841120, reason: '14018:40 = 9.7 天，超上限');
-  });
-
-  test('T16#13 the home shelf reads ten words once and never the chart',
-      () async {
-    // 这是换源的核心断言：首页货架的请求构成必须变。
-    seedFreshWords();
-    _paged('ranking', (pn, ps) => _multiPartRank(3), pastEnd: PastEnd.notPaged);
-    _resetCalls();
-    final feed = await rt.invoke('homeFeed') as Map;
-    _expectNoError(feed);
-    expect(_callsOf('search'), 10, reason: '十词各一页');
-    expect(_callsOf('ranking'), 0, reason: '首页不再读榜单 —— 它正是"不新"的来源');
-    expect(_callsOf('view'), 0, reason: '搜索行没有 videos，不需要补详情');
-    expect(_callsOf('popular'), 1, reason: 'popular 仍要读，featuredSongs 来自它');
-    expect(_list(feed['featuredSongs']), isNotEmpty, reason: '首页歌曲不受换源影响');
-  });
-
-  test('T16#14 a second homeFeed is free inside the 20-minute TTL', () async {
-    seedFreshWords();
-    final first = await rt.invoke('homeFeed') as Map;
-    _expectNoError(first);
-    final searchBefore = _callsOf('search');
-    final second = await rt.invoke('homeFeed') as Map;
-    _expectNoError(second);
-    expect(_callsOf('search') - searchBefore, 0,
-        reason: 'TTL 内不得重发十词');
-    expect(_list(second['albums']).length, _list(first['albums']).length);
-  });
-
-  test('T16#15 one bvid never occupies two slots, even across channels',
-      () async {
-    // 平台层：`fresh_channel_of` 可以让同一条行同时够两个通道的条件 ——
-    // ASMR 词搜到的「助眠」朗读稿落在 228，按 want+标记 是 asmr；长词搜到
-    // 的同一 bvid 落在 228，按 typeid 是 long。两个通道各有各的 `seen`，
-    // 于是**同一条视频被上架两次、两个不同标签**。真机上真的出现过：
-    // `ASMR · 39:52` 与 `人文历史 · 39:52` 是同一个 bvid
-    // （截图留在本地，读数与说明见 evidence/t16/INDEX.md 的
-    // 「一次被真机抓到的缺陷」一节）。
-    //
-    // 通道按 asmr → long → short 构建，高权重通道先认领，所以这里期望
-    // 那条跨界稿以 ASMR 出现且只出现一次。
-    _keyworded('助眠', (pn, ps) => <Map<String, dynamic>>[
-          _freshRow('BVboth00001', word: '助眠', typeid: 228,
-              typename: '人文历史', duration: '39:52', play: 500,
-              title: '【助眠】睡前朗读 全一章'),
-        ]);
-    for (final word in const ['ASMR', '白噪音']) {
-      _keyworded(word, (pn, ps) => <Map<String, dynamic>>[]);
-    }
-    // 长词搜到同一个 bvid。
-    _keyworded('有声书', (pn, ps) => <Map<String, dynamic>>[
-          _freshRow('BVboth00001', word: '有声书', typeid: 228,
-              typename: '人文历史', duration: '39:52', play: 500,
-              title: '【助眠】睡前朗读 全一章'),
-        ]);
-    for (final word in const ['文学朗读', '听书', '讲座', '鬼畜', '歌切', '纯音乐']) {
-      _keyworded(word, (pn, ps) => <Map<String, dynamic>>[]);
-    }
-    final feed = await rt.invoke('homeFeed') as Map;
-    _expectNoError(feed);
-    final albums = _list(feed['albums']).cast<Map>();
-    final ids = [for (final a in albums) '${a['id']}'];
-    expect(ids.where((id) => id == 'BVboth00001').length, 1,
-        reason: '同一个 bvid 只能占一格，实际 $ids');
-    final label = '${(_list(albums.first['artists']).first as Map)['name']}';
-    expect(label, '助眠 · 39:52',
-        reason: '先认领的是高权重的 ASMR 通道，且标签写标题里的 ASMR 词，实际 "$label"');
-  });
-
-  test('T16#15b the same bvid under two words of one channel lands once',
-      () async {
-    // 十词之间会重叠（实测 10 词 300 条去重后 long 31 / asmr 52 / short 51）。
-    // 去重是**整架一次**的，不是每通道一次：跨通道的重复也必须合并，见 T16#15。
-    for (final word in const ['ASMR', '助眠', '白噪音']) {
-      _keyworded(word, (pn, ps) => List.generate(20, (i) => _freshRow(
-            'BVsame00001', word: word, typeid: 21, typename: '日常',
-            duration: '30:00', play: 100 - i,
-          )));
-    }
-    for (final word in const [
-      '有声书', '文学朗读', '听书', '讲座', '鬼畜', '歌切', '纯音乐',
-    ]) {
-      _keyworded(word, (pn, ps) => <Map<String, dynamic>>[]);
-    }
-    final feed = await rt.invoke('homeFeed') as Map;
-    _expectNoError(feed);
-    final albums = _list(feed['albums']).cast<Map>();
-    expect(albums.length, 1, reason: '同一个 bvid 在三个 ASMR 词里出现，只上架一次');
-    expect(albums.first['id'], 'BVsame00001');
-  });
-
-  test('T16#16 the shelf never spends a view request', () async {
-    // 搜索行没有 `videos`（0/20 实测），所以 songCount 写 1 是真话；
-    // 逐条 view 会让首页多 16 个请求换不到信息（T14 §2.3 已证 +2.85 倍延迟）。
-    seedFreshWords();
-    _resetCalls();
-    final feed = await rt.invoke('homeFeed') as Map;
-    _expectNoError(feed);
-    expect(_callsOf('view'), 0);
-    expect(_list(feed['albums']).every((a) => (a as Map)['songCount'] == 1), isTrue,
-        reason: '单条投稿的 songCount 就是 1');
-  });
-
-  // ---- T17 (v0.6.1): ASMR 标签写具体词，不写扁平的 `ASMR` ----
-  //
-  // v0.6.0 为了让 ASMR 通道与短通道的 `音乐综合` 区分开，把所有 asmr 通道的行
-  // 一律写成 `ASMR`。区分问题解决了，但把线上本来就有的信息扔了：三个词加上
-  // `tag` 字段已经能分出 助眠 / 白噪音 / 哄睡 / 环境音，卡片写
-  // 「白噪音 · 20:11」比「ASMR · 20:11」有用（用户 2026-11-24 提出）。
-  //
-  // 判据是**位置**不是优先级：标题里最早出现的那个词胜出，标题一个都没有时
-  // 才由 tag 字段决定。实测 61 行里 36 行标题带词、25 行只有 tag
-  // （evidence/t17/label_tokens.log）。
-
-  test('T17#01 the ASMR shelf names the word, not the umbrella', () async {
-    // 三个 ASMR 词各给一条，标签必须各不相同 —— 扁平 `ASMR` 会让三条一样。
-    for (final word in const ['ASMR', '助眠', '白噪音']) {
-      _keyworded(word, (pn, ps) => <Map<String, dynamic>>[
-            _freshRow('BVA${word.hashCode.abs() % 1000}'.padRight(12, '0'),
-                word: word, typeid: 21, typename: '日常', duration: '20:11',
-                title: '【$word】睡眠环境音', play: 100),
-          ]);
-    }
-    for (final word in const [
-      '有声书', '文学朗读', '听书', '讲座', '鬼畜', '歌切', '纯音乐',
-    ]) {
-      _keyworded(word, (pn, ps) => <Map<String, dynamic>>[]);
-    }
-    final feed = await rt.invoke('homeFeed') as Map;
-    _expectNoError(feed);
-    final labels = [
-      for (final a in _list(feed['albums']).cast<Map>())
-        '${(_list(a['artists']).first as Map)['name']}'
-    ];
-    expect(labels.toSet(), {'ASMR · 20:11', '助眠 · 20:11', '白噪音 · 20:11'},
-        reason: '三条 ASMR 行的标签必须是各自的词（顺序由热度与 bvid 决定，'
-            '所以比集合不比顺序），实际 $labels');
-  });
-
-  test('T17#02 the earliest token in the title wins over priority order',
-      () async {
-    // 「助眠」在前、「白噪音」在后：位置判据要选 助眠。按固定优先级（把
-    // 白噪音排在 助眠 前面）会选 白噪音，两种规则在这里给出不同答案。
-    _keyworded('助眠', (pn, ps) => <Map<String, dynamic>>[
-          _freshRow('BVAorder00001', word: '助眠', typeid: 21, typename: '日常',
-              duration: '30:00', title: '助眠向白噪音 雨声一小时', play: 100),
-        ]);
-    for (final word in const ['ASMR', '白噪音']) {
-      _keyworded(word, (pn, ps) => <Map<String, dynamic>>[]);
-    }
-    for (final word in const [
-      '有声书', '文学朗读', '听书', '讲座', '鬼畜', '歌切', '纯音乐',
-    ]) {
-      _keyworded(word, (pn, ps) => <Map<String, dynamic>>[]);
-    }
-    final feed = await rt.invoke('homeFeed') as Map;
-    _expectNoError(feed);
-    final album = _list(feed['albums']).cast<Map>().first;
-    expect('${(_list(album['artists']).first as Map)['name']}', '助眠 · 30:00',
-        reason: '标题里 助眠 在前，标签就该是 助眠');
-  });
-
-  test('T17#03 a filename-style row falls back to its tag, not to ASMR',
-      () async {
-    // 真机上一批行的标题是纯文件名/人名（「心跳声」「好看呆呆芦荟胶」），标题
-    // 里一个词都没有，只有 `tag` 字段写 `助眠`。扁平 `ASMR` 会把它们埋掉。
-    _keyworded('助眠', (pn, ps) => <Map<String, dynamic>>[
-          _freshRow('BVAtag0000001', word: '助眠', typeid: 21, typename: '日常',
-              duration: '5:54', title: '心跳声',
-              tag: '助眠,放松,耳机', play: 100),
-        ]);
-    for (final word in const ['ASMR', '白噪音']) {
-      _keyworded(word, (pn, ps) => <Map<String, dynamic>>[]);
-    }
-    for (final word in const [
-      '有声书', '文学朗读', '听书', '讲座', '鬼畜', '歌切', '纯音乐',
-    ]) {
-      _keyworded(word, (pn, ps) => <Map<String, dynamic>>[]);
-    }
-    final feed = await rt.invoke('homeFeed') as Map;
-    _expectNoError(feed);
-    final album = _list(feed['albums']).cast<Map>().first;
-    expect('${(_list(album['artists']).first as Map)['name']}', '助眠 · 5:54',
-        reason: '标题无词时由 tag 决定，而不是退回扁平 ASMR');
-  });
-
-  test('T17#04 the ASMR label never leaks a wire zone name', () async {
-    // 线上分区是 音乐综合 / 人文历史 时，标签仍必须是 ASMR 系的名字 —— 否则
-    // 会和短/长通道自己的 `音乐综合`、`人文历史` 撞标签，那正是 v0.6.0 要修的
-    // 问题（evidence/t16/R1_live_channels.log）。
-    const cases = <List<Object>>[
-      ['BVAlive00000001', 130, '音乐综合', '白噪音 · 8:52'],
-      ['BVAlive00000002', 228, '人文历史', '助眠 · 12:16'],
-      ['BVAlive00000003', 21, '日常', '哄睡 · 1:00:00'],
-    ];
-    _keyworded('助眠', (pn, ps) => <Map<String, dynamic>>[
-          for (final c in cases)
-            _freshRow(c[0] as String, word: '助眠', typeid: c[1] as int,
-                typename: c[2] as String, duration: '8:52',
-                title: '${c[3]}'.split(' · ').first + ' 素材',
-                play: 100),
-        ]);
-    for (final word in const ['ASMR', '白噪音']) {
-      _keyworded(word, (pn, ps) => <Map<String, dynamic>>[]);
-    }
-    for (final word in const [
-      '有声书', '文学朗读', '听书', '讲座', '鬼畜', '歌切', '纯音乐',
-    ]) {
-      _keyworded(word, (pn, ps) => <Map<String, dynamic>>[]);
-    }
-    final feed = await rt.invoke('homeFeed') as Map;
-    _expectNoError(feed);
-    final labels = [
-      for (final a in _list(feed['albums']).cast<Map>())
-        '${(_list(a['artists']).first as Map)['name']}'
-    ];
-    expect(labels, isNotEmpty);
-    for (final label in labels) {
-      for (final zone in const ['音乐综合', '人文历史', '日常']) {
-        expect(label.contains(zone), isFalse,
-            reason: 'ASMR 槽的标签不得出现线上分区「$zone」，实际 "$label"');
-      }
-    }
   });
 
   test('T11#01 artistSongs(limit=100) answers on the REAL two-page response',

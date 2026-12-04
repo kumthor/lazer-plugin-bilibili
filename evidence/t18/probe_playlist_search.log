@@ -1,0 +1,14 @@
+cookieLen=672 saltLen=32 navCode=0
+
+=== A. wbi/search/type 各 search_type ===
+  type=playlist   http=200 code=-1200 msg=被降级过滤的请求 bytes=36 rows=0
+  type=media_list http=200 code=-1200 msg=被降级过滤的请求 bytes=36 rows=0
+  type=season     http=200 code=-1200 msg=被降级过滤的请求 bytes=36 rows=0
+  type=special    http=200 code=-1200 msg=被降级过滤的请求 bytes=36 rows=0
+
+=== B. 明文 search/type playlist 对照 ===
+  plain http=200 code=-1200 msg=被降级过滤的请求 rows=0
+
+=== C. app 端 search/type playlist ===
+  app.bilibili.com http=200 code=0 msg=OK bytes=145 rows=0
+  api.bilibili.com http=200 code=0 msg=OK bytes=145 rows=0

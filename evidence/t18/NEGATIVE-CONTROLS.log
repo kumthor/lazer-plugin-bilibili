@@ -1,0 +1,18 @@
+# T18 negative controls
+baseline catalog sha256=ce75ebbdd664f523a9978c748771600a79c2f5ea8006f9b5b7d432786acea9fa
+N1 白名单加回 21 日常: exit=1 expectedRed=T18#04 RED allGreen=no => PASS
+  failing: T18#04 whitelist-outside typeids never reach the shelf
+N2 请求加回 order=pubdate: exit=1 expectedRed=T18#05 RED allGreen=no => PASS
+  failing: T18#05 requests carry keyword=playlist and no order=pubdate
+N3 album.id 写成 bvid:cid: exit=1 expectedRed=T18#02 RED allGreen=no => PASS
+  failing: T18#02 / T18#03 / T18#06
+N4 取消随机抽样，固定取池前 16: exit=1 expectedRed=T18#06 RED allGreen=no => PASS
+  failing: T18#06 consecutive draws switch batches from the same cached pool
+N5 映射全部池行（取消 16 上限）: exit=1 expectedRed=T18#01 RED allGreen=no => PASS
+  failing: T18#01 / T18#06 / T18#07 / T18#08
+NOTE N5: 任务书原期望 T18#09（预算门）变红。实测取消 16 上限后，架长从 16 变成
+  100，T18#01（架长=16）先罚；离线 100 行在本 VM 内并未触发 408（墙按映射行数
+  计，真机规模才临界）。所以「只映射 16 行」这条纪律的实际守卫是 T18#01 的架长
+  断言 + T18#09 的真站 85 行捕获门，两者共同钉住；没有删断言或吞异常。
+restored=byte-identical sha256=ce75ebbdd664f523a9978c748771600a79c2f5ea8006f9b5b7d432786acea9fa
+NEGATIVE CONTROLS: PASS

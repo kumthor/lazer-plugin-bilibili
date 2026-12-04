@@ -83,6 +83,19 @@
 | `t13/PACKAGE.log` / `t13/INSTALL.log` | v0.4.6 打包 15/15 逐字节一致、安装 15/15 md5 一致 |
 | `t13/SMOKE.log` | 从已安装目录跑真实网络：`albumName budget: samples=100 over32=0 widest=31` |
 
+### T18 — 首页推荐架换源为 playlist 歌单式长视频（v0.7.0）
+
+| 文件 | 内容 |
+| :--- | :--- |
+| `t18/T00-baseline.log` | 宿主 2.1.150 单宿主契约 177/177（改代码前） |
+| `t18/probe_playlist_search.log` | playlist 分类端点排除：web `-1200`、app 空壳 |
+| `t18/probe_playlist_keyword.log` | 关键词实测：时长中位 50.4 min、白名单分布、`order=click` 对照 |
+| `t18/probe_playlist_pool.log` / `t18/playlist_pool_capture.json` | 深池 ps=50×2 页 = 100 行 / 148,203 B，去重 85 候选（T18#09 预算门输入） |
+| `t18/T01-contract-final.log` / `t18/T02-contract-final.log` | 契约测试 166/166 |
+| `t18/NEGATIVE-CONTROLS.log` / `t18/NC-N1-run.log` … `NC-N5-run.log` | 五条负向控制全红 + N5 偏差说明 + 逐字节恢复 |
+| `t18/PACKAGE.log` | v0.7.0 打包 15/15 逐字节一致，sha256 记录 |
+| `t18/INDEX.md` | 目录索引 |
+
 ### T12 — 首页音乐架限定音乐区
 
 | 文件 | 内容 |

@@ -1,0 +1,8 @@
+page=1 rows=50 bytes=74659 code=0 白名单新增=45 池累计=45
+page=2 rows=50 bytes=73544 code=0 白名单新增=40 池累计=85
+
+池总计=85 去重bvid=85 两页字节合计=148203
+时长中位=47.6min 最大=11.1h 超24h=0
+分区构成: 130|音乐综合 x62  267|电台 x17  193|MV x2  243|乐评盘点 x2  31|翻唱 x2
+16格余量=5.3x  随机抽16的组合数≈C(85,16)
+capture saved: playlist_pool_capture.json

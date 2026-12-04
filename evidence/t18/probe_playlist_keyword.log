@@ -1,0 +1,49 @@
+=== A. app 端 search_type=playlist 完整回包 ===
+  http=200 code=0 bytes=145 body={"code":0,"message":"OK","ttl":1,"data":{"trackid":"","qv_id":"","pages":0,"page":0,"total":0,"exp_str":"","keyword":"","result_is_recommend":0}}
+
+=== B. 关键词搜索（默认综合序，order 不传）===
+  kw="playlist" http=200 code=0 rows=30 bytes=44708 ms=549 numResults=1000
+    durMed=50.4min durMax=12.9h ageMed=5921.0h withVideos=0/30 multiP=0
+    tids: 130|音乐综合 x20  267|电台 x6  31|翻唱 x1  208|校园学习 x1  21|日常 x1  243|乐评盘点 x1
+    - [音乐综合] 【PLAYLIST】低皮质醇爵士音乐 无压力放轻松take it slow. ⧸ smo | 101:9 | play=526470 | BV1mtYw6qEQh
+    - [音乐综合] 【Playlist】纯音乐｜“是i人喜欢的治愈蓝调时刻”｜学霸学习备考看书放松冥想轻音乐 | 49:8 | play=2112739 | BV1m2pTzCEXc
+    - [音乐综合] 【Playlist】古典纯音乐+下雨声｜“雾漫残碑，时间在这里静止”｜含倒计时｜新古典暗 | 53:42 | play=13871 | BV1CR1LzSEkv
+    - [音乐综合] 【低皮质醇 · 安静推进】low cortisol jazz playlist 🎧｜舒 | 126:15 | play=420221 | BV162HC6jEmx
+    - [音乐综合] 【PLAYLIST】低皮质醇爵士音乐-无压力放轻松 no stress ⧸ smooth | 43:52 | play=531160 | BV1xUez6kE9w
+    - [音乐综合] 𝘾𝙝𝙞𝙡𝙡 𝙇𝙤𝙛𝙞 𝙈𝙚𝙡𝙤𝙙𝙮 · ❄️「冬日避难所」 | 61:27 | play=729678 | BV1krDbByExo
+  kw="歌单" http=200 code=0 rows=30 bytes=42721 ms=585 numResults=1000
+    durMed=357.6min durMax=14.5h ageMed=2750.4h withVideos=0/30 multiP=0
+    tids: 130|音乐综合 x12  31|翻唱 x4  193|MV x4  21|日常 x3  27|动画综合 x2  267|电台 x2  208|校园学习 x1  242|娱乐粉丝创作 x1
+    - [校园学习] 【阿梓歌】梓有音乐最安全 近期循环 作业学习歌单 （持续更新~ | 395:41 | play=364679 | BV11Nuz6yEVX
+    - [翻唱] 8小时极致享受！十一出行必备梓歌！112首精修梓合集 | 474:25 | play=147950 | BV1qhaQ6REmh
+    - [音乐综合] 【神仙打架】华语乐坛神仙打架150首歌曲，经典歌曲合集，带滚动歌词（分P） | 667:37 | play=43260101 | BV1BDk2YCEHF
+    - [音乐综合] 【Hi-Res无损音质】盘点华语经典歌曲100首，让你看看神仙打架的年代，当年的华语乐坛 | 439:40 | play=9601355 | BV1aSV66MEjf
+    - [翻唱] 【阿梓】伤感苦情歌全收录 | 821:50 | play=2156837 | BV1gq4y167mq
+    - [动画综合] 阿梓翻唱的一些猪友歌会曲目 | 81:10 | play=21318 | BV1xt12zzEWE
+  kw="Playlist 纯音乐" http=200 code=0 rows=30 bytes=45339 ms=594 numResults=1000
+    durMed=49.1min durMax=14.4h ageMed=2915.6h withVideos=0/30 multiP=0
+    tids: 130|音乐综合 x20  267|电台 x5  59|演奏 x2  21|日常 x2  208|校园学习 x1
+    - [音乐综合] 【Playlist】纯音乐｜“是i人喜欢的治愈蓝调时刻”｜学霸学习备考看书放松冥想轻音乐 | 49:8 | play=2112750 | BV1m2pTzCEXc
+    - [电台] 【陪你学习】2小时静心学习背景音乐 | 纯音乐lofi hip hop music【学习 | 122:39 | play=4770554 | BV1Zs411A717
+    - [演奏] 【Playlist】湖边｜纯音乐+环境音｜轻松舒缓纯音乐｜工作 放松 学习丨图书馆 自习 | 61:26 | play=1893 | BV1yb1YzhETm
+    - [音乐综合] 【Playlist】纯音乐｜“落日揉碎在落雪的黄昏，木屋守着一整个冬日温柔”｜含倒计时｜ | 56:40 | play=903 | BV1yjkkzSEmL
+    - [电台] 〖Playlist·无径之林〗我的孤独是一座花园🍃 | 37:35 | play=1503171 | BV1Bt421g7Mc
+    - [音乐综合] 【Playlist】如果你也喜欢抬头看树|心流纯音乐|适合看书/休息/思考/工作 | 38:31 | play=673 | BV1EfkizoE65
+
+=== C. playlist 关键词翻页有效性与窗口 ===
+  page2 rows=30 bytes=45178 p1∩p2=3/30
+    durMed=47.5min durMax=2.6h ageMed=5227.8h withVideos=0/30 multiP=0
+    tids: 130|音乐综合 x22  21|日常 x4  267|电台 x2  31|翻唱 x1  243|乐评盘点 x1
+
+=== D. order=click（热度序）对照：playlist 词 ===
+  order=click rows=30 bytes=45164 code=0
+    durMed=39.4min durMax=15.5h ageMed=14150.1h withVideos=0/30 multiP=0
+    tids: 130|音乐综合 x17  267|电台 x9  193|MV x1  21|日常 x1  187|海外剧 x1  31|翻唱 x1
+    - [电台] 【陪你学习|盛夏自习室】夏天最凉爽的一间学习读书自习室|summer haze|lofi | 863:26 | play=6914290
+    - [音乐综合] 𝙋𝙡𝙖𝙮𝙡𝙞𝙨𝙩 | 𝙍&amp;𝘽精选 每一首都是仙品！| 氛围感 | 28:58 | play=5635943
+    - [MV] 【K-POP歌单】女团向 | 女Solo向｜写作业/浴室/化妆/运动歌单1（自用） | 681:7 | play=4438476
+    - [音乐综合] Playlist·早起提神歌单·清凉沁人的薄荷味汽水·清爽欢快的旋律 | 26:10 | play=3826778
+    - [音乐综合] 𝙋𝙡𝙖𝙮𝙡𝙞𝙨𝙩 | 什么?是下雨天专属氛围感歌单🌧️| 雨天𝙍&a | 38:46 | play=3409645
+    - [音乐综合] 𝙋𝙡𝙖𝙮𝙡𝙞𝙨𝙩 | 全站最忧郁的歌单💔| 孤独氛围感歌单😢| 独处 | 35:8 | play=3323140
+
+capture saved: playlist_rows_capture.json
