@@ -22,6 +22,17 @@
 
 ## 索引
 
+### T20 / T19 — Lazer 2.1.300 适配与性能优化（v0.8.0 / v0.7.1）
+
+| 文件 | 内容 |
+| :--- | :--- |
+| `t19/PACKAGE.log` | v0.7.1 打包读数：15/15 条目与 `src/` 逐字节一致、每文件 sha256/md5、`zipBytes=74272`、`zipSha256=b776a51e…` |
+| `t19/INSTALL.log` | v0.7.1 安装读数：15/15 md5 与 ZIP 一致、`installedVersion=0.7.1`、`.network-enabled` 在位 |
+| `t20/PACKAGE.log` | v0.8.0 打包读数：15/15 逐字节一致、`zipBytes=79115`、`zipSha256=432ed3ac…`、`minAppVersion=2.1.300` |
+| `t20/INSTALL.log` | v0.8.0 安装读数：15/15 md5 一致、`installedVersion=0.8.0`、`.network-enabled` 在位 |
+
+本轮的两个 P0 回归（`editPlaylists` 门控、CDN 拒绝后的重试死链）结论来自宿主源码定位，不是读数；对应的契约断言是 `T20#01` 与 `T20#02/#03`，见 `test/plugin_contract_test.dart`。
+
 ### T17 — ASMR 槽写具体词
 
 | 文件 | 内容 |

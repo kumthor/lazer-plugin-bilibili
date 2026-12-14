@@ -7,13 +7,17 @@ local M = {}
 
 local COOKIE_KEY = "session_cookie"
 local DEVICE_KEY = "device_buvid"
+local LYRICS_SOURCE_KEY = "pref_lyrics_source"
 local cookie = host.storage_get(COOKIE_KEY)
 if type(cookie) ~= "string" then cookie = "" end
 local device = host.storage_get(DEVICE_KEY)
 if type(device) ~= "string" then device = nil end
+local lyrics_source = host.storage_get(LYRICS_SOURCE_KEY)
+if lyrics_source ~= "lrclib_first" then lyrics_source = "auto" end
 local qr_cookie = ""
 local qr_url = ""
 local resets = {}
+local cache_clears = {}
 
 M.user = nil
 M.mid = 0
@@ -61,7 +65,22 @@ function M.csrf()
   return M.field("bili_jct") or M.field("csrf") or ""
 end
 
+function M.lyrics_source() return lyrics_source end
+
+function M.set_lyrics_source(value)
+  local next_value = value == "lrclib_first" and "lrclib_first" or "auto"
+  if next_value == lyrics_source then return end
+  lyrics_source = next_value
+  host.storage_set(LYRICS_SOURCE_KEY, next_value)
+end
+
 function M.on_reset(callback) resets[#resets + 1] = callback end
+
+function M.on_cache_clear(callback) cache_clears[#cache_clears + 1] = callback end
+
+function M.clear_caches()
+  for index = 1, #cache_clears do pcall(cache_clears[index]) end
+end
 
 function M.reset()
   M.user = nil

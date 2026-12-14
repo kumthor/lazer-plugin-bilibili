@@ -30,17 +30,21 @@ local QUALITY_ID = {
 -- request instead of three, and stays inside the deadline.
 local CACHE_TTL_MS = 180 * 1000
 local CACHE_LIMIT = 16
+local RETRY_WINDOW_MS = 15 * 1000
 local cache = {}
 local cache_order = {}
+local last_serve_key = nil
+local last_serve_quality = nil
+local last_serve_at = 0
 
-local function cache_get(key)
+local function cache_get_entry(key)
   local entry = cache[key]
   if entry == nil then return nil end
   if host.now() - entry.at >= entry.ttl then
     cache[key] = nil
     return nil
   end
-  return entry.value
+  return entry
 end
 
 local function cache_put(key, value, ttl)
@@ -51,18 +55,26 @@ local function cache_put(key, value, ttl)
       cache[oldest] = nil
     end
   end
-  cache[key] = { value = value, at = host.now(), ttl = ttl }
+  local entry = { value = value, at = host.now(), ttl = ttl, cursors = {} }
+  cache[key] = entry
+  return entry
 end
 
--- Login change invalidates the resolved URLs: they are issued to a session.
-store.on_reset(function()
+local function reset_stream_cache()
   cache = {}
   cache_order = {}
-end)
+  last_serve_key = nil
+  last_serve_quality = nil
+  last_serve_at = 0
+end
+
+-- Login change or explicit cache clear invalidates resolved URLs.
+store.on_reset(reset_stream_cache)
+store.on_cache_clear(reset_stream_cache)
 
 local function cid_of(bvid, supplied)
   if supplied ~= nil and util.text(supplied) ~= "" then return util.text(supplied) end
-  local body = http.get("/x/web-interface/view", { bvid = bvid })
+  local body = http.view(bvid)
   local data = type(body.data) == "table" and body.data or {}
   local pages = util.list(data.pages)
   if #pages == 0 then errors.throw("notfound") end
@@ -85,6 +97,27 @@ local function distance(a, b)
   return delta
 end
 
+-- Collect primary + backup CDN URLs for one DASH audio track (deduplicated, HTTPS).
+local function collect_urls(item)
+  local urls = {}
+  local seen = {}
+  local function add(raw)
+    local u = util.text(raw)
+    if u == "" then return end
+    u = util.https(u)
+    if seen[u] ~= true then
+      seen[u] = true
+      urls[#urls + 1] = u
+    end
+  end
+  add(util.field(item, "baseUrl", "base_url"))
+  local backups = util.list(util.field(item, "backupUrl", "backup_url"))
+  for index = 1, #backups do
+    add(backups[index])
+  end
+  return urls
+end
+
 -- Picks the audio track. When the requested tier is missing the closest
 -- available AAC is returned instead of raising: the host has its own
 -- fallbackChain (platform_catalog.dart:333) that retries every lower tier, so
@@ -96,15 +129,17 @@ local function select_audio(dash, quality)
   local candidates = {}
   for index = 1, #audios do
     local item = audios[index]
-    if type(item) == "table" and codec_ok(item) and util.text(util.field(item, "baseUrl", "base_url")) ~= "" then
-      candidates[#candidates + 1] = item
+    if type(item) == "table" and codec_ok(item) then
+      local urls = collect_urls(item)
+      if #urls > 0 then candidates[#candidates + 1] = item end
     end
   end
 
   local flac = nil
   if type(dash.flac) == "table" and type(dash.flac.audio) == "table" then
     local item = dash.flac.audio
-    if util.text(util.field(item, "baseUrl", "base_url")) ~= "" then flac = item end
+    local urls = collect_urls(item)
+    if #urls > 0 then flac = item end
   end
 
   if (target == "original" or target == "hires" or target == "flac") and flac ~= nil then
@@ -165,45 +200,87 @@ local function ttl_of(data)
   return ttl
 end
 
-function M.stream(id, quality, cid)
-  local bvid, parsed_cid = ids.parse(id)
-  local resolved_cid = parsed_cid
-  if resolved_cid == "" then resolved_cid = cid_of(bvid, cid) end
+local function fetch_playurl(key, bvid, resolved_cid)
+  local body = http.get("/x/player/playurl", {
+    bvid = bvid,
+    cid = resolved_cid,
+    qn = 120,
+    fnval = 4048,
+    fnver = 0,
+    fourk = 1,
+    voice_balance = 1,
+  })
+  local data = type(body.data) == "table" and body.data or {}
+  return cache_put(key, data, ttl_of(data))
+end
 
-  local key = bvid .. ":" .. resolved_cid
-  local cached = cache_get(key)
-  local data
-  if cached ~= nil then
-    data = cached
-  else
-    local body = http.get("/x/player/playurl", {
-      bvid = bvid,
-      cid = resolved_cid,
-      qn = 120,
-      fnval = 4048,
-      fnver = 0,
-      fourk = 1,
-      voice_balance = 1,
-    })
-    data = type(body.data) == "table" and body.data or {}
-    cache_put(key, data, ttl_of(data))
-  end
-
+local function resolve_track(data, quality)
   if is_preview(data) then errors.throw("forbidden") end
-
   local dash = type(data.dash) == "table" and data.dash or {}
   local has_dash_audio = #util.list(dash.audio) > 0 or
                           (type(dash.flac) == "table" and type(dash.flac.audio) == "table")
   local has_durl = #util.list(data.durl) > 0
   if not has_dash_audio and not has_durl then errors.throw("forbidden") end
-
   local best, is_flac = select_audio(dash, quality)
-  local url = util.text(util.field(best, "baseUrl", "base_url"))
-  if url == "" then errors.throw("forbidden") end
+  local urls = collect_urls(best)
+  if #urls == 0 then errors.throw("forbidden") end
+  return best, is_flac, urls
+end
+
+function M.stream(id, quality, cid)
+  local bvid, parsed_cid = ids.parse(id)
+  local resolved_cid = parsed_cid
+  if resolved_cid == "" then resolved_cid = cid_of(bvid, cid) end
+
+  local qkey = util.text(quality)
+  if qkey == "" then qkey = "original" end
+  local key = bvid .. ":" .. resolved_cid
+  local now = host.now()
+  -- Lazer 2.1.300 `_resolveCheckedStream` (app_state.dart:5687-5726) retries
+  -- stream() immediately after a CDN 401/403/404/410 and aborts if the URL is
+  -- identical. On a back-to-back retry of the same (key, quality) within 15s,
+  -- rotate to the next DASH backupUrl first (0 extra playurl HTTP), then
+  -- bypass cache to re-sign once backup candidates are exhausted.
+  local is_retry = last_serve_key == key and
+                   last_serve_quality == qkey and
+                   (now - last_serve_at) <= RETRY_WINDOW_MS
+
+  local entry = cache_get_entry(key)
+  local best, is_flac, urls
+  local url_index = 1
+  if entry ~= nil then
+    best, is_flac, urls = resolve_track(entry.value, qkey)
+    local cur = entry.cursors[qkey] or 1
+    if is_retry then
+      if cur < #urls then
+        url_index = cur + 1
+        entry.cursors[qkey] = url_index
+      else
+        cache[key] = nil
+        entry = fetch_playurl(key, bvid, resolved_cid)
+        best, is_flac, urls = resolve_track(entry.value, qkey)
+        url_index = 1
+        entry.cursors[qkey] = 1
+      end
+    else
+      if cur <= #urls then url_index = cur end
+    end
+  else
+    entry = fetch_playurl(key, bvid, resolved_cid)
+    best, is_flac, urls = resolve_track(entry.value, qkey)
+    entry.cursors[qkey] = 1
+  end
+
+  local url = urls[url_index]
+  if url == nil or url == "" then errors.throw("forbidden") end
   local bandwidth = util.number(best.bandwidth, 0)
 
+  last_serve_key = key
+  last_serve_quality = qkey
+  last_serve_at = host.now()
+
   return {
-    url = util.https(url),
+    url = url,
     -- The host MIME table only accepts audio/mp4 and audio/flac
     -- (remote_source.dart:475-491); anything else is treated as unplayable.
     contentType = is_flac and "audio/flac" or "audio/mp4",

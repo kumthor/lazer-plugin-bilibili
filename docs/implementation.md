@@ -26,9 +26,11 @@
 - 逐行解析 300 行 LRC 就要 408 条指令量级，所以**不在 Lua 里拼 LRC 字符串**：歌词只返回结构化的 `lines[]`（`{text, startMs}`），时间轴由宿主合成。
 - 搬运字幕能扛约 5 600 行；加 3 次 `gsub` 清洗后上限降到约 3 600 行，因此把字幕行数闸门定在 **1200 行**（3 倍余量）。
 
-## 3. 只有 14 个 host API
+## 3. 只有 14 个 host API（2.1.300 新增 3 个，共 17）
 
-v2.0.210 提供：`json_encode` / `json_decode` / `now` / `url_encode` / `random_hex` / `cookie_compact` / `cookie_field` / `cookie_merge` / `crypto` / `http` / `websocket` / `websocket_server` / `storage_get` / `storage_set`。
+2.1.300 的基线仍是 v2.0.210 的那 14 个：`json_encode` / `json_decode` / `now` / `url_encode` / `random_hex` / `cookie_compact` / `cookie_field` / `cookie_merge` / `crypto` / `http` / `websocket` / `websocket_server` / `storage_get` / `storage_set`。
+
+2.1.300 在它之上**新增 3 个**：`add_setting` / `now_playing` / `update_page_element`。三者都不是基线，所以调用前必须同时做两件事——`type(host.x) == "function"` 判存在、`pcall` 兜异常。光判存在不够：`add_setting` 对非法 spec 会抛，而抛在 `describe()` 里等于整个插件加载失败。
 
 更新版本的源码树里出现的 `url_decode` / `log` / `sleep` / `timer` / `http_json` 等**不在**这个版本内，实现中一律不用。缺 `sleep` 意味着 412 风控只能返回错误让用户重试，不能自动退避。
 
@@ -357,3 +359,73 @@ B 站没有可消费的 playlist 分类端点（`search_type=playlist` web 端 `
 任务书要求 N5（取消 16 上限）让预算门 T18#09 变红。实测取消后架长变 100，T18#01（架长=16）先罚；离线 100 行在本 VM 里没有触发 408——墙按映射行数计，真机规模才临界。
 
 "只映射 16 行"这个不变量实际由两条断言共同钉住：T18#01 的架长断言 + T18#09 的真站 85 行预算门。删掉其中任何一条，另一条仍能拦住回归；两条都在，才同时覆盖"离线结构"与"真站规模"。这是守卫分工，不是把断言挪走。
+
+## 29. 能力声明不是文档，是门控：`editPlaylists` 在 2.1.300 变成了开关
+
+v0.7.1 已经实现了 `createPlaylist` 与 `addToPlaylist`，但 `manifest.capabilities` 里没有 `editPlaylists`——在 2.1.150 上完全无感，因为那个版本只按 op 是否存在来决定 UI。
+
+2.1.300 改成了**按能力门控**：`playlist_picker_dialog.dart` 有三处、`music_platform_state.dart` 有一处，合计 7 处 `editPlaylists` 校验。少了这条声明，界面上表现为：
+
+- 「添加到歌单」弹窗里，所有自建 B 站收藏夹**消失**（只剩系统歌单）；
+- 「新建歌单」的「单平台歌单」选项**置灰**。
+
+两个现象都不报错、不写日志，从插件侧看不到任何异常——它只是"没被问到"。这类回归只能靠**读宿主源码找门控点**发现，跑测试永远跑不出来。
+
+补声明之后，还有一件必须做的检查：那个 501 的 `removeFromPlaylist` 是不是也该一起声明。答案是**不**——全仓检索 2.1.300 的 UI 对 `removeFromPlaylist` 是零调用，声明它只会让一个没人调的 op 变成"看起来支持"。**能力声明要跟真实调用方对齐，不是跟 op 实现对齐。**
+
+## 30. 宿主的重试是「再问一次」，插件必须保证答案会变
+
+2.1.300 引入了 CDN 拒绝探测：`playback_http.dart` 里 `playbackRejection` 把 401/403/404/410 标记为拒绝，`app_state.dart` 的 `_resolveCheckedStream` 拿到拒绝后**立刻再调一次 `stream()`**。
+
+关键在 `:5708` 那行判断——如果第二次返回的 URL 与 Headers 与被拒项**完全相同**，恢复流程直接中止。也就是说：宿主的重试契约是"再问一次"，它默认你会给不同的答案；**如果插件对同一个 `(id, quality)` 返回确定性结果，这次重试就是纯空转**。
+
+v0.7.1 恰好是确定性的：`stream` 缓存 180 s，且只取 `dash.audio[].baseUrl`，完全忽略 `backupUrl`。B 站每个音频流通常给 2–3 条备链（不同 CDN 集群），忽略它们等于把"换一个节点"的能力扔掉。
+
+改法是把缓存从「一个 URL」升级成「一条链 + 一个游标」：
+
+- `collect_urls()` 收主链与所有 `backupUrl`，去重、只留 HTTPS；
+- 15 s 窗口内对同一个 `(key, quality)` 的连续调用轮换到下一个节点——**0 额外 `playurl` 请求**，因为链已经在手里；
+- 备链耗尽才击穿缓存重签（这才第二次发 `playurl`）；
+- 窗口外或换了音质/曲目，回到缓存头部，正常命中。
+
+15 s 这个窗口是从宿主的探测时序反推的：拒绝探测发生在起播的几秒内，再长的窗口会把"用户手动重播"也当成故障重试，反而每次都给不同节点。测试里用 `T20#02`/`T20#03` 把两个方向都钉住：连续四次返回 `主 → 备1 → 备2 → 新主`，且切音质再切回仍命中缓存。
+
+## 31. 扩展 API 一律 `type` + `pcall` 守卫，能力声明才敢直接抬版本
+
+2.1.300 新增了 `host.add_setting`、`host.now_playing`、`host.update_page_element` 三个 API。它们不属于 2.1.150 的 14 个基线，所以调用前必须先判存在：
+
+```lua
+if type(host.add_setting) ~= "function" then return end
+local ok, saved = pcall(host.add_setting, { ... })
+```
+
+`pcall` 不是防御性冗余——`add_setting` 的 spec 里有 `type = "select"` + `options`，宿主对非法 spec 会抛，而抛在 `describe()` 里等于整个插件加载失败。守卫之后的行为是：旧宿主静默跳过（功能不可用但不崩），新宿主正常注册。
+
+这条也是 `minAppVersion` 敢直接从 2.1.150 抬到 2.1.300 的前提：声明的是"最低能用的版本"，而守卫保证的是"低于它也不炸"。
+
+## 32. `MusicId.cacheKey` 里的 `%3A`：插件页拿不到 bvid，只能反解 id
+
+`host.now_playing()` 返回的 `MusicId.cacheKey` 形如：
+
+```
+bilibili:community.bilibili.music:song:BVmulti00001%3A2002
+```
+
+`%3A` 就是分 P 身份的冒号被 URL 编码。所以插件页要做的第一步是 `host.url_encode` 的逆运算——但残版 Lua 5.3 没有 `url_decode`，只能按字面替换。这里必须处理两种形态：带 `%3A`（分 P）与不带（纯 bvid），否则单 P 视频的信息页会读不到 cid。
+
+拿到 `bvid:cid` 之后走 `http.view(bvid)` 共享缓存：**如果用户是从列表点进来的，`view` 早就在缓存里了，这里 0 请求**。`T20#07` 断言的正是这一点（`_callsOf('view') == 1` 全程不变），因为"信息页每点一次刷新就发一次 `view`"是完全可接受的表象，却会让这个页面在高频点击下变成风控触发器。
+
+## 33. 清缓存必须保住的三样东西
+
+`clear_cache` 是个 `action` 型设置，用户点一下就该把「看起来坏掉了」的状态清干净。但有三样**不能清**，清了就是从"修缓存"变成"登出 + 重新配偏好"：
+
+| 键 | 清了会怎样 |
+| :--- | :--- |
+| `session_cookie` | 用户被登出，扫码重来 |
+| `device_buvid` | 设备号变化，风控重新认识这台机器，短期更容易被判异常 |
+| `pref_lyrics_source` | 用户刚设的歌词源偏好被重置回默认 |
+
+实现上不是"清完再补回去"，而是给持久化层加 `on_cache_clear` 回调注册：每个缓存模块自己注册清理函数，`store.clear_caches()` 只跑回调，**持久化键的删除集合是白名单式的**。这样以后新增缓存忘了注册，症状是"清了没清掉"（可见），而不是"清了不该清的"（不可见且要重新登录）。
+
+`T20#09` 把这三样都断言了：清完之后 `session` 仍返回同一账号、`lyrics_source` 仍是 `lrclib_first`，而 `view` 与 `playurl` 确实重新发了一次请求。
+

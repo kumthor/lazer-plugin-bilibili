@@ -27,8 +27,35 @@ local errors = require("bili.errors")
 
 local M = {}
 
+-- Lightweight bvid -> aid cache populated opportunistically from list rows so
+-- comments / setFavorite / addToPlaylist avoid /view requests even for synthetic
+-- test fixtures whose aid is not derived from BV1 math.
+local AID_CACHE_LIMIT = 512
+local aid_cache = {}
+local aid_order = {}
+
+local function aid_remember(bvid, aid)
+  if type(bvid) ~= "string" or bvid == "" then return end
+  if type(aid) ~= "number" or aid <= 0 then return end
+  if aid_cache[bvid] == nil then
+    aid_order[#aid_order + 1] = bvid
+    while #aid_order > AID_CACHE_LIMIT do
+      local oldest = table.remove(aid_order, 1)
+      aid_cache[oldest] = nil
+    end
+  end
+  aid_cache[bvid] = aid
+end
+
 -- Login, logout and re-login change what every cursor is allowed to serve.
-store.on_reset(function() pager.reset() end)
+local function reset_pager_and_aid()
+  pager.reset()
+  aid_cache = {}
+  aid_order = {}
+end
+
+store.on_reset(reset_pager_and_aid)
+store.on_cache_clear(reset_pager_and_aid)
 
 local function data_of(body)
   if type(body) ~= "table" or type(body.data) ~= "table" then return {} end
@@ -60,16 +87,18 @@ local function song_rows(rows, opts)
   local leave_blank = type(opts) == "table" and opts.leaveAlbumBlank == true
   local out = {}
   local source = util.list(rows)
+  local overrides = { id = "", leaveAlbumBlank = leave_blank }
   for index = 1, #source do
     local item = source[index]
     if type(item) == "table" then
-      local bvid = util.text(util.field(item, "bvid", "bv_id"))
+      local bvid = util.text(item.bvid or item.bv_id)
       if bvid ~= "" then
-        local cid = util.text(util.field(item, "cid"))
-        local song = models.song(item, {
-          id = ids.of(bvid, cid),
-          leaveAlbumBlank = leave_blank,
-        })
+        if type(item.aid) == "number" and item.aid > 0 then
+          aid_remember(bvid, item.aid)
+        end
+        local cid = util.text(item.cid)
+        overrides.id = cid == "" and bvid or (bvid .. ":" .. cid)
+        local song = models.song(item, overrides)
         -- 历史遗留：`models.song` 已经用同一个 bvid 设过 albumId，这里是幂等
         -- 重赋值。保留是因为删它只会扩大 diff，没有收益；**不要**把它读成
         -- "albumId 在这里有第二套规则"。
@@ -172,7 +201,7 @@ end
 -- cache entries (lyrics, play state) still hit; asking for a part keeps the part.
 function M.song(id)
   local bvid, cid = ids.parse(id)
-  local body = http.get("/x/web-interface/view", { bvid = bvid })
+  local body = http.view(bvid)
   local data = data_of(body)
   local pages = util.list(data.pages)
   local part = nil
@@ -215,7 +244,7 @@ end
 -- multi-part video is the closest thing to one.
 function M.album(id)
   local bvid, cid = ids.parse(id)
-  local body = http.get("/x/web-interface/view", { bvid = bvid })
+  local body = http.view(bvid)
   local data = data_of(body)
   local pages = util.list(data.pages)
   local owner = type(data.owner) == "table" and data.owner or {}
@@ -249,7 +278,7 @@ local ALBUM_SONG_CEILING = 100
 
 function M.album_songs(id, limit, offset)
   local bvid, _ = ids.parse(id)
-  local body = http.get("/x/web-interface/view", { bvid = bvid })
+  local body = http.view(bvid)
   local data = data_of(body)
   local pages = util.list(data.pages)
   local want = util.number(limit, 100)
@@ -363,8 +392,11 @@ end
 
 -- Cover backfill cache. list-all returns no cover at all, so each folder needs
 -- one extra `ps=1` request. Without a cache that is N requests every time the
--- library panel opens; with a 6 h TTL it is N once per session.
+-- library panel opens; with a 6 h memory TTL + 24 h persisted snapshot (keyed
+-- by mid), cold restarts skip the 20 serial cover probes as well.
 local COVER_TTL_MS = 6 * 60 * 60 * 1000
+local COVER_PERSIST_TTL_MS = 24 * 60 * 60 * 1000
+local COVER_STORAGE_KEY = "fav_covers_v1"
 local COVER_LIMIT = 100
 -- Hard ceiling per call: a library with hundreds of folders must not turn one
 -- UI open into hundreds of requests. Folders past the budget keep the folder's
@@ -372,11 +404,72 @@ local COVER_LIMIT = 100
 local COVER_BUDGET = 20
 local covers = {}
 local cover_order = {}
+local covers_loaded_mid = nil
+local covers_dirty = false
 
-store.on_reset(function()
+-- Short-lived list-all cache (N5): host collections() calls playlists() and
+-- favorites() back-to-back, and set_favorite() reads default_id again.
+local FOLDERS_TTL_MS = 5 * 60 * 1000
+local folders_cache = nil
+
+local function reset_folder_caches(clear_persisted)
   covers = {}
   cover_order = {}
-end)
+  covers_loaded_mid = nil
+  covers_dirty = false
+  folders_cache = nil
+  if clear_persisted then
+    host.storage_set(COVER_STORAGE_KEY, nil)
+  end
+end
+
+store.on_reset(function() reset_folder_caches(false) end)
+store.on_cache_clear(function() reset_folder_caches(true) end)
+
+local function load_persisted_covers(mid)
+  if covers_loaded_mid == mid then return end
+  covers_loaded_mid = mid
+  local raw = host.storage_get(COVER_STORAGE_KEY)
+  if type(raw) ~= "string" or raw == "" then return end
+  local ok, doc = pcall(host.json_decode, raw)
+  if not ok or type(doc) ~= "table" then return end
+  if util.text(doc.mid) ~= util.text(mid) then return end
+  local at = util.number(doc.at, 0)
+  if at <= 0 or host.now() - at >= COVER_PERSIST_TTL_MS then return end
+  if type(doc.map) ~= "table" then return end
+  for k, v in pairs(doc.map) do
+    if type(k) == "string" and type(v) == "string" and covers[k] == nil then
+      cover_order[#cover_order + 1] = k
+      covers[k] = { value = v, at = at }
+    end
+  end
+end
+
+local function flush_persisted_covers(mid)
+  if not covers_dirty then return end
+  covers_dirty = false
+  local map = {}
+  for index = 1, #cover_order do
+    local k = cover_order[index]
+    local entry = covers[k]
+    if entry ~= nil then map[k] = entry.value end
+  end
+  local ok, encoded = pcall(host.json_encode, { mid = util.text(mid), at = host.now(), map = map })
+  if ok and type(encoded) == "string" then
+    host.storage_set(COVER_STORAGE_KEY, encoded)
+  end
+end
+
+local function folder_rows_cached(mid)
+  if folders_cache ~= nil and folders_cache.mid == mid and
+     host.now() - folders_cache.at < FOLDERS_TTL_MS then
+    return folders_cache.rows
+  end
+  local body = http.get("/x/v3/fav/folder/created/list-all", { up_mid = mid })
+  local rows = util.list(data_of(body).list)
+  folders_cache = { mid = mid, rows = rows, at = host.now() }
+  return rows
+end
 
 local function cover_get(id)
   local entry = covers[id]
@@ -399,6 +492,7 @@ local function cover_put(id, value)
   -- A failed lookup is cached as an empty string so an empty or broken folder
   -- is not retried on every open; models.playlist treats "" as "no cover".
   covers[id] = { value = value or "", at = host.now() }
+  covers_dirty = true
 end
 
 -- 收藏夹 list-all 不返回封面，用第一个视频的 cover 回填。
@@ -434,15 +528,17 @@ end
 function M.playlists(limit, offset)
   if store.cookie() == "" then return {} end
   local mid = current_mid()
-  local body = http.get("/x/v3/fav/folder/created/list-all", { up_mid = mid })
-  local rows = util.list(data_of(body).list)
+  load_persisted_covers(mid)
+  local rows = folder_rows_cached(mid)
   local page = pager.slice(rows, limit, offset)
   -- Covers are resolved AFTER slicing: only the folders actually returned cost
   -- a request, and only up to COVER_BUDGET of them.
   local budget = { used = 0, truncated = false }
-  return util.map_rows(page, function(item)
+  local out = util.map_rows(page, function(item)
     return models.playlist(item, folder_is_default(item), folder_cover(item, budget), mid)
   end)
+  flush_persisted_covers(mid)
+  return out
 end
 
 -- Remote-paged listing (favourite folder / default folder / UP uploads).
@@ -502,10 +598,13 @@ local CHART_RID = "0"
 local chart_cache = {}
 local chart_order = {}
 
-store.on_reset(function()
+local function reset_chart_cache()
   chart_cache = {}
   chart_order = {}
-end)
+end
+
+store.on_reset(reset_chart_cache)
+store.on_cache_clear(reset_chart_cache)
 
 local function chart_key(rid) return "chart:" .. rid end
 
@@ -576,8 +675,7 @@ end
 function M.favorites(limit, offset)
   if store.cookie() == "" then return {} end
   local mid = current_mid()
-  local body = http.get("/x/v3/fav/folder/created/list-all", { up_mid = mid })
-  local rows = util.list(data_of(body).list)
+  local rows = folder_rows_cached(mid)
   local default_id = nil
   for index = 1, #rows do
     if folder_is_default(rows[index]) then
@@ -596,6 +694,25 @@ function M.favorites(limit, offset)
   end, limit, offset, 40, pager.PLAINTEXT_BUDGET)
 end
 
+-- Resolve bvid -> numeric aid without unnecessary /view requests (N1):
+--   1. opportunistic aid_cache from list rows
+--   2. deterministic BV1 -> aid math (0 requests, ~78 instructions)
+--   3. shared http.view(bvid) fallback for non-BV1 edge cases
+local function aid_of(bvid)
+  local cached = aid_cache[bvid]
+  if cached ~= nil then return cached end
+  local decoded = ids.to_aid(bvid)
+  if decoded ~= nil and decoded > 0 then
+    aid_remember(bvid, decoded)
+    return decoded
+  end
+  local view = http.view(bvid)
+  local aid = util.number(data_of(view).aid, 0)
+  if aid <= 0 then error("Gateway code -400", 0) end
+  aid_remember(bvid, aid)
+  return aid
+end
+
 -- `id` is a song identity and MUST go through ids.parse. T7/D1: this op used a
 -- bare `util.text(id)`, so every row coming from `charts` or
 -- `homeFeed.featured` — which carry `bvid:cid` since v0.2.0 — was sent as
@@ -606,11 +723,8 @@ end
 function M.set_favorite(id, favorite)
   auth.require_user()
   local bvid, _ = ids.parse(id)
-  local view = http.get("/x/web-interface/view", { bvid = bvid })
-  local aid = util.number(data_of(view).aid, 0)
-  if aid <= 0 then error("Gateway code -400", 0) end
-  local folders = http.get("/x/v3/fav/folder/created/list-all", { up_mid = store.mid })
-  local rows = util.list(data_of(folders).list)
+  local aid = aid_of(bvid)
+  local rows = folder_rows_cached(store.mid)
   local default_id = nil
   for index = 1, #rows do
     if folder_is_default(rows[index]) then
@@ -642,18 +756,10 @@ end
 -- folders and turned every one of them into a 501 on tap — from "one thing
 -- works" to "three of four fail". Neither half is useful without the other.
 
--- One `view` per song to turn a bvid into the `aid` that fav/resource/deal
--- wants. Capped, not truncated: a caller that asks for 21 songs gets `param`
--- and no request is sent, because silently adding the first 20 would report
--- success for a write that did not happen.
+-- Hard cap on songs per addToPlaylist call. Capped, not truncated: a caller
+-- that asks for 21 songs gets `param` and no request is sent, because silently
+-- adding the first 20 would report success for a write that did not happen.
 local ADD_BUDGET = 20
-
-local function aid_of(bvid)
-  local view = http.get("/x/web-interface/view", { bvid = bvid })
-  local aid = util.number(data_of(view).aid, 0)
-  if aid <= 0 then error("Gateway code -400", 0) end
-  return aid
-end
 
 function M.add_to_playlist(playlist, songs)
   auth.require_user()
@@ -721,6 +827,7 @@ function M.create_playlist(name, is_public)
   local id = util.text(util.field(data, "id", "media_id"))
   if id == "" then errors.throw("transient") end
   -- The folder list changed, so the cached listing is stale.
+  folders_cache = nil
   pager.reset()
   return models.playlist(data, false, nil, store.mid)
 end
@@ -824,10 +931,13 @@ local MUSIC_CHART_RID = "3"
 local album_cache = {}
 local popular_cache = nil
 
-store.on_reset(function()
+local function reset_album_and_popular()
   album_cache = {}
   popular_cache = nil
-end)
+end
+
+store.on_reset(reset_album_and_popular)
+store.on_cache_clear(reset_album_and_popular)
 
 -- One popular response shared by homeFeed and the album probe. They used to
 -- fetch it separately, so opening the home page cost two identical requests.
@@ -944,10 +1054,13 @@ local playlist_pool_cache = nil
 -- 抽样序号：同一毫秒的两次调用也必须换批（宿主强制刷新会在 TTL 内再调插件）。
 local playlist_draw_serial = 0
 
-store.on_reset(function()
+local function reset_playlist_pool()
   playlist_pool_cache = nil
   playlist_draw_serial = 0
-end)
+end
+
+store.on_reset(reset_playlist_pool)
+store.on_cache_clear(reset_playlist_pool)
 
 local function playlist_pool()
   local cached = playlist_pool_cache
@@ -1005,24 +1118,23 @@ end
 local function fresh_label(item)
   local zone = util.clean_title(util.text(item.typename))
   if zone == "" then zone = "B站视频" end
+  local raw_dur = item.duration
   local seconds = 0
-  if type(item.duration) == "number" then seconds = math.floor(item.duration) end
-  local text = util.text(item.duration)
-  local length = string.len(text)
-  local total = 0
-  local start = 1
-  if length > 0 then
+  if type(raw_dur) == "number" then
+    seconds = math.floor(raw_dur)
+  elseif type(raw_dur) == "string" and raw_dur ~= "" then
+    local total = 0
+    local start = 1
     while true do
-      local colon = string.find(text, ":", start, true)
-      local part
-      if colon == nil then part = string.sub(text, start) else part = string.sub(text, start, colon - 1) end
-      local piece = tonumber(util.trim(part))
+      local colon = string.find(raw_dur, ":", start, true)
+      local part = colon == nil and string.sub(raw_dur, start) or string.sub(raw_dur, start, colon - 1)
+      local piece = tonumber(part)
       if piece == nil or piece < 0 then piece = 0 end
       total = total * 60 + piece
       if colon == nil then break end
       start = colon + 1
     end
-    seconds = total
+    seconds = math.floor(total)
   end
   if seconds <= 0 or seconds > DURATION_CEILING then return zone end
   if seconds >= 3600 then
@@ -1156,7 +1268,7 @@ local function album_rows()
       -- exact part count). A failure skips the request, not the album: the feed
       -- row still says how many parts there are, and one dead video must not
       -- take the whole shelf down.
-      local ok, body = pcall(http.get, "/x/web-interface/view", { bvid = util.text(item.bvid) })
+      local ok, body = pcall(http.view, util.text(item.bvid))
       local album = album_from(item, ok and body or nil)
       if album ~= nil then out[#out + 1] = album end
     else
@@ -1219,8 +1331,7 @@ function M.recommendations(limit, seed)
   if take > 100 then take = 100 end
   local id = util.text(seed)
   if id == "" then
-    local popular = http.get("/x/web-interface/popular", { ps = 1, pn = 1 })
-    local rows = util.list(data_of(popular).list)
+    local rows = popular_rows()
     if #rows == 0 then return {} end
     id = util.text(rows[1].bvid)
   end
@@ -1255,9 +1366,7 @@ function M.comments(id, limit, offset)
   -- the comment panel fail for exactly the rows T6 had just made visible. The
   -- aid is per-video, so the cid is parsed and dropped on purpose.
   local bvid, _ = ids.parse(id)
-  local view = http.get("/x/web-interface/view", { bvid = bvid })
-  local aid = util.number(data_of(view).aid, 0)
-  if aid <= 0 then error("Gateway code -400", 0) end
+  local aid = aid_of(bvid)
 
   local cap = 20
   local hops = pager.hops(skip, want, cap)
@@ -1322,6 +1431,240 @@ function M.comments(id, limit, offset)
     -- asking instead of closing the thread on a budget cutoff.
     hasMore = truncated or (total ~= nil and skip + #replies < total),
   }
+end
+
+local radio_seed_cursor = 0
+local radio_last_tail = nil
+local info_last_bvid = nil
+local info_last_part = 0
+
+local function reset_radio_and_info()
+  radio_seed_cursor = 0
+  radio_last_tail = nil
+  info_last_bvid = nil
+  info_last_part = 0
+end
+
+store.on_reset(reset_radio_and_info)
+store.on_cache_clear(reset_radio_and_info)
+
+-- 私人漫游 / 无限电台（B2，对接 Lazer 2.1.300 StationSession 续播引擎）。
+-- 有 seed 则按该曲查相关推荐；无 seed 则在热门池与上次返回尾项间轮换种子，
+-- 避免续播时重复拉回同一批歌曲。零新增域名权限，匿名可用。
+function M.radio(kind, seed, playlist, limit)
+  local take = util.number(limit, 30)
+  if take < 1 then take = 30 end
+  if take > 100 then take = 100 end
+
+  local seed_bvid = ""
+  local raw_seed = util.text(seed)
+  if raw_seed ~= "" then
+    local ok, parsed = pcall(ids.parse, raw_seed)
+    if ok and parsed ~= "" then seed_bvid = parsed end
+  end
+  if seed_bvid == "" then
+    if radio_last_tail ~= nil and (radio_seed_cursor % 2) == 1 then
+      seed_bvid = radio_last_tail
+    else
+      local rows = popular_rows()
+      local total = #rows
+      if total == 0 then return {} end
+      local pick = (radio_seed_cursor % total) + 1
+      seed_bvid = util.text(rows[pick].bvid)
+    end
+  end
+  if seed_bvid == "" then return {} end
+  radio_seed_cursor = radio_seed_cursor + 1
+
+  local body = http.get("/x/web-interface/archive/related", { bvid = seed_bvid })
+  local rows = util.list(data_of(body))
+  local sliced = {}
+  for index = 1, #rows do
+    if #sliced >= take then break end
+    sliced[#sliced + 1] = rows[index]
+  end
+  local out = song_rows(sliced)
+  if #out > 0 then
+    local last = out[#out]
+    if type(last) == "table" and type(last.albumId) == "string" and last.albumId ~= "" then
+      radio_last_tail = last.albumId
+    end
+  end
+  return out
+end
+
+-- ---------------------------------------------------------------------------
+-- Now Playing Bilibili info page (C1: Lazer 2.1.300 describe.pages + copy_text)
+-- ---------------------------------------------------------------------------
+
+local function decode_colon_escape(text)
+  local out = text
+  while true do
+    local at = string.find(out, "%3A", 1, true)
+    if at == nil then at = string.find(out, "%3a", 1, true) end
+    if at == nil then break end
+    out = string.sub(out, 1, at - 1) .. ":" .. string.sub(out, at + 3)
+  end
+  return out
+end
+
+local function last_segment(text)
+  local pos = 1
+  local last = 0
+  while true do
+    local at = string.find(text, ":", pos, true)
+    if at == nil then break end
+    last = at
+    pos = at + 1
+  end
+  if last == 0 then return text end
+  return string.sub(text, last + 1)
+end
+
+local function parse_track_identity(track)
+  if type(track) ~= "table" then return nil, "" end
+  local raw_id = util.text(track.id)
+  if raw_id ~= "" then
+    local seg = decode_colon_escape(last_segment(raw_id))
+    local ok, bvid, cid = pcall(ids.parse, seg)
+    if ok and bvid ~= "" then return bvid, cid end
+    local ok2, bvid2, cid2 = pcall(ids.parse, decode_colon_escape(raw_id))
+    if ok2 and bvid2 ~= "" then return bvid2, cid2 end
+  end
+  local album_key = util.text(track.albumKey)
+  if album_key ~= "" then
+    local ok3, bvid3, cid3 = pcall(ids.parse, decode_colon_escape(last_segment(album_key)))
+    if ok3 and bvid3 ~= "" then return bvid3, cid3 end
+  end
+  return nil, ""
+end
+
+local function current_playing_bvid()
+  if type(host.now_playing) ~= "function" then return nil, "" end
+  local ok, track = pcall(host.now_playing)
+  if not ok or type(track) ~= "table" then return nil, "" end
+  return parse_track_identity(track)
+end
+
+local function clip_page_text(text, max_bytes)
+  if string.len(text) <= max_bytes then return text end
+  -- Walk back to a UTF-8 lead byte so truncation never splits a multi-byte char.
+  local cut = max_bytes
+  while cut > 1 do
+    local b = string.byte(text, cut)
+    if b == nil or b < 128 or b >= 192 then break end
+    cut = cut - 1
+  end
+  return string.sub(text, 1, cut - 1) .. "…"
+end
+
+local function update_info_element(element_id, text)
+  if type(host.update_page_element) ~= "function" then return end
+  pcall(host.update_page_element, {
+    page = "bili_info",
+    id = element_id,
+    text = text,
+  })
+end
+
+function M.info_page_refresh()
+  local bvid, cid = current_playing_bvid()
+  if bvid == nil or bvid == "" then
+    info_last_bvid = nil
+    info_last_part = 0
+    local msg = "当前未播放 B 站视频。"
+    update_info_element("summary", msg)
+    update_info_element("desc", "")
+    return { ok = false, reason = "no_bilibili_track" }
+  end
+  local body = http.view(bvid)
+  local data = data_of(body)
+  local title = util.clean_title(util.text(data.title))
+  if title == "" then title = bvid end
+  local owner = type(data.owner) == "table" and data.owner or {}
+  local up_name = util.clean_title(util.text(owner.name))
+  if up_name == "" then up_name = "未知 UP 主" end
+  local up_mid = util.text(owner.mid)
+  local pages = util.list(data.pages)
+  local total_parts = #pages
+  local part_index = 0
+  local part_name = ""
+  if cid ~= "" then
+    for index = 1, total_parts do
+      if util.text(pages[index].cid) == cid then
+        part_index = index
+        part_name = util.clean_title(util.text(pages[index].part))
+        break
+      end
+    end
+  end
+  info_last_bvid = bvid
+  info_last_part = part_index
+
+  local url = "https://www.bilibili.com/video/" .. bvid
+  if total_parts > 1 and part_index > 1 then
+    url = url .. "?p=" .. tostring(part_index)
+  end
+  local lines = {
+    "标题：" .. title,
+    "UP 主：" .. up_name .. (up_mid ~= "" and (" (UID " .. up_mid .. ")") or ""),
+    "BV 号：" .. bvid .. (total_parts > 1 and (" · 共 " .. tostring(total_parts) .. " P") or ""),
+  }
+  if total_parts > 1 and part_index > 0 then
+    lines[#lines + 1] = "当前分 P：P" .. tostring(part_index) .. (part_name ~= "" and (" " .. part_name) or "")
+  end
+  lines[#lines + 1] = "链接：" .. url
+  local summary = clip_page_text(table.concat(lines, "\n"), 3000)
+
+  local raw_desc = util.trim(util.text(data.desc))
+  local desc_text = raw_desc == "" and "简介：（无）" or ("简介：\n" .. clip_page_text(raw_desc, 3000))
+  update_info_element("summary", summary)
+  update_info_element("desc", desc_text)
+  return {
+    ok = true,
+    bvid = bvid,
+    part = part_index,
+    parts = total_parts,
+    url = url,
+    summary = summary,
+    desc = desc_text,
+  }
+end
+
+function M.info_page_copy(element_id)
+  local bvid, cid = current_playing_bvid()
+  local part_index = 0
+  if bvid ~= nil and bvid ~= "" then
+    if cid ~= "" then
+      local ok, body = pcall(http.view, bvid)
+      if ok then
+        local pages = util.list(data_of(body).pages)
+        for index = 1, #pages do
+          if util.text(pages[index].cid) == cid then
+            part_index = index
+            break
+          end
+        end
+      end
+    end
+    info_last_bvid = bvid
+    info_last_part = part_index
+  else
+    bvid = info_last_bvid
+    part_index = info_last_part
+  end
+  if bvid == nil or bvid == "" then errors.throw("notfound") end
+
+  local text
+  if element_id == "copy_bvid" then
+    text = bvid
+  else
+    text = "https://www.bilibili.com/video/" .. bvid
+    if part_index > 1 then
+      text = text .. "?p=" .. tostring(part_index)
+    end
+  end
+  return { text = text, version = bvid, done = true }
 end
 
 return M

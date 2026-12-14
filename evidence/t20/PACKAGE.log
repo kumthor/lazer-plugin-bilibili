@@ -1,0 +1,24 @@
+# bilibili-0.8.0.zip
+version=0.8.0
+minAppVersion=2.1.300
+entries=15
+OK   manifest.json 872B sha256=94ce76db7949ed81 md5=c084c917cf97e09975f671af1706367a
+OK   main.lua 8397B sha256=5c58fe6b4ba15d66 md5=a8ec6a39427dd9998126db13381d188b
+OK   README.md 23223B sha256=c78f9e83fd7602a4 md5=22592aadea1ba77165de7246fa9734ef
+OK   bili/auth.lua 6637B sha256=794263f58b7188e6 md5=ecf4a364ae3598cfdcddd73452c5d033
+OK   bili/catalog.lua 68748B sha256=1426db02b4c45ffe md5=bf5bc4d3ca2868def841b4f50822a27b
+OK   bili/errors.lua 5022B sha256=87c710c5e5cca11f md5=331b1310dd281ba3ce61664684caeba2
+OK   bili/http.lua 11435B sha256=a89cf91f76a689e5 md5=07ab965368616862a9eb684e58b3015e
+OK   bili/ids.lua 3884B sha256=000b9863891891b3 md5=ec4657bd451e419b9c2cf7d1e5b4ba0b
+OK   bili/lyrics.lua 13302B sha256=a6e08a6cbadb2de8 md5=6a709a0d7d1c77ce4beaacbc97ad1b17
+OK   bili/models.lua 11706B sha256=0814c49a70b0383c md5=bf556610e3c6360bbfaf62d0d8e027ba
+OK   bili/pager.lua 13709B sha256=05a12f9502fda6b6 md5=ce8aae2c403fc0741d367538603f4a83
+OK   bili/store.lua 3145B sha256=048ad03aac07643d md5=025c9aceeaf89d0cf99dce629c4f14ab
+OK   bili/stream.lua 9543B sha256=2f8bd3209b87543f md5=c46595245951b9d577a874edc501c686
+OK   bili/util.lua 15414B sha256=9e8d5f27baac7bb8 md5=20db133c45de4c5caab134a9e61d28cc
+OK   bili/wbi.lua 6877B sha256=bfae14bd7dee6808 md5=2a298d52e6995855392c8c35a8610e5e
+zipBytes=79115
+zipSha256=432ed3acc66c941b42732ad9a491b96844df7f4fa7aeabcb8547ea7cb713a319
+zipMd5=e30d03afb88d877a1317270b7216f791
+byteIdentical=15/15
+PACKAGE: PASS -> <plugin>\bilibili-0.8.0.zip

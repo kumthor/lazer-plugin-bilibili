@@ -4,6 +4,78 @@
 
 ---
 
+## 🚀 v0.8.0 (2026-12-14) — Lazer 2.1.300 适配：能力门控、换链重试、漫游电台与插件页
+
+宿主从 2.1.150 升到 2.1.300 后，有两处**直接在界面上失效**，本轮把它们连同新版扩展点一起补齐。不新增 Lua 模块（仍是 `main.lua` + 12 个 `bili/*.lua`，15 个 ZIP 条目），宿主源码零改动，网络白名单零新增。
+
+### 🐛 两处 2.1.300 回归
+
+- **`editPlaylists` 强制门控**：2.1.300 在 `playlist_picker_dialog.dart` 与 `music_platform_state.dart` 新增 7 处 `editPlaylists` 校验。v0.7.1 虽已实现 `createPlaylist`/`addToPlaylist` 但没声明该能力，升级后「添加到歌单」会把所有自建收藏夹隐藏、「新建单平台歌单」直接置灰。补声明后恢复；全仓检索确认 2.1.300 UI 对 `removeFromPlaylist` 零调用，所以本次仍保持 501。
+- **CDN 拒绝后重试命中同一条死链**：2.1.300 新增 `playback_http.dart` 的拒绝探测与 `app_state.dart` 的 `_resolveCheckedStream`，CDN 返回 401/403/404/410 时会立刻二次调用 `stream()`；若拿回完全相同的 URL+Headers 就中止恢复。而 v0.7.1 的 `stream` 缓存 180 s 且忽略 DASH `backupUrl`，重试必然返回同一条死链。
+
+### ✨ 新增
+
+- **`stream` 换链**：收集去重后的 HTTPS 主链 + `backupUrl` 列表；15 秒内对同一 `(曲目, 音质)` 的连续重试按 `主链 → backup[1] → backup[2]` 轮换（**0 额外 `playurl` 请求**），备链耗尽后自动击穿缓存重签；切换音质或切歌再切回仍命中 180 s 缓存。
+- **`radio` 私人漫游**：对接 2.1.300 的 `StationSession` 无限续播，支持显式 `bvid:cid` 种子；无种子时用热门行轮换，同一次续播复用 `popular_rows` 缓存。
+- **正在播放页「B站视频信息」**：`nowPlaying: true` 插件页，解析 `host.now_playing()` 的 `MusicId.cacheKey`（含 `%3A`），复用 `view_cache`（**0 额外 `/view`**）展示 BV 号 / UP 主 / 分 P / 完整简介，`copy_text` 一键复制 `?p=N` 链接或 BV 号。
+- **可搜索插件设置**：歌词源优先级（`auto` / `lrclib_first`）与清理缓存（清空 view / stream / cover / WBI 缓存，**保留 `session_cookie` 与用户偏好**）。
+- **`MEDIA` 兜底头**：补 `*.bilivideo.com` / `*.bilivideo.cn` 的默认 `Referer` 与 `User-Agent`，供 `MediaRequestRules` 的 LRU 淘汰后或冷队列恢复时使用。
+
+### ✅ 验证
+
+- 契约测试 **183/183**（173 既有 + 10 条 T20 新增），在 Lazer 2.1.300 真实源码树上跑。
+- 静态门 12/12 全 0（`GATES: PASS`）、行号锚 `ALL LINE REFS OK`（含 2.1.300 宿主 6 锚）、ZIP 解码预检 PASS。
+- 打包 15/15 逐字节一致、安装 15/15 md5 一致、`.network-enabled` 在位。
+- `T20#10` 用紧缩预算（50k < 250k）启动并模拟 VM 崩溃重启：持久化的 `wbi_salt_v1` / `session_cookie` / `pref_lyrics_source` 零丢失，重启后 `search` 的 `nav` 调用数为 0。
+
+### 📌 登记
+
+- **明确不迁 Wasm 运行时**：2.1.300 的 Wasm 路径是 3 s 墙钟、256 KiB 单次 `host_call` 硬顶、`wasd` 纯 Dart 解释器 1.6–2.9 s 冷启动且 `host_call` 经 `LuaPluginHostBridge` 双跳，对「一次 `search` 74 行」这种负载没有收益。
+- **指令预算没变**：2.1.300 的 `patch_lua_dardo_plus.dart` 仍对每条 `CALL`/`TAILCALL`/`TFORCALL` 执行 `await callAsync`，默认仍是 250 000，且启动阶段也计入——T19 的热路径结论全部保值。
+- `minAppVersion` 抬到 `2.1.300`。扩展 API 全部走 `type(host.x) == "function"` + `pcall` 守卫，旧宿主不会崩但对应功能不可用；要回 2.1.150 只能回退 v0.7.1。
+
+---
+
+## 🚀 v0.7.1 (2026-12-10) — 第一性原理性能优化：网络去冗余 + VM 热路径
+
+不改功能、不加模块、不动宿主。两件事：把全链路里重复的 HTTP 请求去掉，把踩在 Lua VM 陷阱上的热路径重写。
+
+### 🔍 根因
+
+- **网络冗余**：播放单曲全链路（`stream` + `song` + `lyrics` + `comments`×2 + `album` + `albumSongs`）对同一视频重复请求 `/x/web-interface/view` 5–7 次；`addToPlaylist(20 首)` 串行发 20 次 `view` 只为换 `aid`；`playlists(20)` 每次重启串行发 20 次 `fav/resource/list?ps=1` 补封面。
+- **VM 陷阱**：宿主对**每条 `CALL`/`TAILCALL`/`TFORCALL`** 都执行一次 `await callAsync` 并新建 `LuaStack`。同步字节码是几十纳秒，而每次 Lua 函数调用或 `pairs()` 迭代都要经历一次 Dart `Future` 挂起/恢复。原 `util.field`（vararg + `select`）、逐字符 `clean_title`/`trim`/`wbi.encode`/`glyph_cols` 和 `models.song` 的嵌套调用正好踩满。
+
+### ✨ 变化
+
+- **`ids.to_aid(bvid)`**：纯 Lua 5.3 的 BV1→aid 确定性数学双射，**0 网络请求**、约 78 指令/次。`aid_of()` 三级解析：列表顺手采集 `aid_cache` → 数学解码 → `http.view` 兜底。
+- **共享 `http.view` 缓存**：TTL 10 min、LRU 32，只投影 `{bvid, aid, title, pic, cover, desc, duration, videos, owner, pages}`；`stream` / `song` / `album` / `albumSongs` / `lyrics` 全部接进去。
+- **`wbi.seed_from_nav`**：复用 `auth.session()` 已拉回的 `wbi_img`；salt 持久化到 `host.storage`（TTL 6 h，`-403` 自动失效刷新），VM 重启后 `search` 的 `nav` 调用从 1 降到 0。
+- **列表缓存**：`list-all` 5 min 缓存（`createPlaylist` / `store.on_reset` 失效）；收藏夹封面持久化（按 `mid` 隔离，TTL 24 h），重启后 20 个夹子不再发 20 次封面探测。
+- **热路径**：局部化 stdlib；`trim`/`https` 首尾字节快路径；`clean_title` 用原生 `gsub` + 按需实体解码；`columns`/`clip` 改单次 `string.byte(s, 1, total)` 批量取码点 + `total*2 <= max` 零循环剪枝；`pager.signature` 加 O(1) 主键快路径。
+
+### 📊 实测（Lazer 2.1.150 真实运行时）
+
+| 场景 | 优化前 | 优化后 | 改善 |
+| :--- | ---: | ---: | ---: |
+| `06b_song_hydrate`（播歌后） | 1 HTTP / 81 ms | **0 HTTP** / 1 ms | 81× |
+| `06e_comments_p2`（缓存命中） | 1 HTTP / 80 ms | **0 HTTP** / <1 ms | >100× |
+| `09_addToPlaylist(20 首)` | **21 HTTP** / 1,687 ms | **1 HTTP** / 81 ms | 20.8× |
+| `12_restart_playlists(20)` | **21 HTTP** / 1,691 ms | **1–2 HTTP** / 8 ms | 10–21× |
+| 字段读取（700 次） | 22,128 ins / 27.6 ms | 1,428 ins / 0.11 ms | 255× |
+| `clean_title`（35 条高亮） | 72,877 ins / 44.9 ms | 2,884 ins / 4.3 ms | 10.4× |
+| `bv2av`（20 条真实视频） | 20 次 `view` / ~1,600 ms | 1,564 ins / 1.43 ms | 1,120× |
+
+### ✅ 验证
+
+- 契约测试 **173/173**（166 既有 + 7 条 T19），静态门 12/12 全 0、行号锚 `ALL LINE REFS OK`。
+- 打包 15/15 逐字节一致、安装 15/15 md5 一致。
+
+### 📌 登记
+
+- 还有三项数量级红利必须改宿主才能拿：①`patch_lua_dardo_plus.dart` 只对 `isAsync` 闭包做 `await`；②`host.http_batch` 并发原语；③宿主侧 JSON 字段投影。插件侧无法自行实现。
+
+---
+
 ## 🚀 v0.7.0 (2026-12-04) — 首页推荐架换源为 playlist 歌单式长视频
 
 用户反馈 T15–T17 的十词三通道「新发行」里塞进了电竞/公开课/校园学习，且每次点开都是同一批。v0.7.0 把它整段退役，换成单词 `playlist` 的综合序深池 + 每次随机抽 16。

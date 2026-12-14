@@ -220,6 +220,7 @@ console.log(JSON.stringify({
   sha256,
   size: zipBuffer.length,
   platforms: ['windows', 'macos', 'linux', 'android', 'ios'],
-  minAppVersion: '2.0.210',
+  // manifest 是唯一真相源；这里写死过一次 2.0.210，结果和市场清单一直对不上。
+  minAppVersion: manifest.minAppVersion || '2.0.210',
 }, null, 2));
 console.log('--------------------------\n');

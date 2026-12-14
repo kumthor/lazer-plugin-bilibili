@@ -113,9 +113,14 @@ end
 
 -- Signature of one row's leading scalar fields. Rows are re-decoded on every
 -- request, so identity comparison cannot detect a repeated page; comparing a
--- stable scalar signature can.
+-- stable scalar signature can. Fast path: check canonical primary keys in O(1)
+-- before falling back to sorting up to 8 scalar fields.
 local function signature(row)
   if type(row) ~= "table" then return "" end
+  local pk = row.bvid or row.rpid or row.id or row.mid or row.media_id
+  if pk ~= nil and (type(pk) == "string" or type(pk) == "number") then
+    return "pk=" .. util.text(pk)
+  end
   local keys = {}
   for key, value in pairs(row) do
     local kind = type(value)

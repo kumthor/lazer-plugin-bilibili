@@ -19,17 +19,36 @@ local http = require("bili.http")
 local util = require("bili.util")
 local ids = require("bili.ids")
 local errors = require("bili.errors")
+local store = require("bili.store")
 
 local M = {}
 
 local NOTE = "♪"               -- 必须是字面量: string.char(9834) 会让 VM 启动失败
-local SUB_LINE_CAP = 1200       -- 3 次 gsub 清洗在 1200 行 612ms, 离 408 有 3 倍余量
+local SUB_LINE_CAP = 1200       -- 保留 1200 行契约上限，清洗快路径把 CPU 压至 <25ms
 local LRCLIB = "https://lrclib.net/api/search?q="
 
+local sfind = string.find
+local sgsub = string.gsub
+local sbyte = string.byte
+local ssub = string.sub
+local slen = string.len
+local mfloor = math.floor
+
 local function clean(t)
-  local s = string.gsub(t, NOTE, "")
-  s = string.gsub(s, "^ ", "")
-  s = string.gsub(s, " $", "")
+  local s = t
+  if sfind(s, NOTE, 1, true) ~= nil then
+    s = sgsub(s, NOTE, "")
+  end
+  local b1 = sbyte(s, 1)
+  if b1 == nil then return "" end
+  local b2 = sbyte(s, -1)
+  if b1 == 32 or b2 == 32 then
+    local a, b = 1, slen(s)
+    if b1 == 32 then a = 2 end
+    if b2 == 32 then b = b - 1 end
+    if a > b then return "" end
+    s = ssub(s, a, b)
+  end
   return s
 end
 
@@ -105,16 +124,10 @@ local function subtitle_url_of(item)
   return url
 end
 
--- view 数据 -> 主源 lines[]. 网络/JSON 异常一律抛 transient: 宿主按"请求失败"
+-- bvid+cid -> 主源 lines[]. 网络/JSON 异常一律抛 transient: 宿主按"请求失败"
 -- 处理, 不会把空结果落盘成 pureMusic. 确实无字幕返回 nil 让调用方转兜底.
-local function subtitle_lines(bvid, cid, view)
-  local data = view.data
-  local part_cid = cid
-  if part_cid == "" then
-    local pages = util.list(data.pages)
-    if #pages == 0 then return nil end
-    part_cid = util.text(pages[1].cid)
-  end
+local function subtitle_lines(bvid, part_cid)
+  if part_cid == "" then return nil end
 
   -- 用 /x/player/wbi/v2 而不是 /x/player/v2: 实测同一 bvid 前者返回
   -- ai-zh,ai-en,ai-es,ai-ar,ai-pt 五路, 后者只回 ai-zh 一路.
@@ -152,15 +165,17 @@ local function subtitle_lines(bvid, cid, view)
     if type(row) == "table" then
       -- Cue validation: a line without a numeric start would land at 0 ms and
       -- stack every later line on top of it.
-      local from = tonumber(row["from"])
-      local to = tonumber(row["to"])
+      local from = row["from"]
+      if type(from) ~= "number" then from = tonumber(from) end
+      local to = row["to"]
+      if type(to) ~= "number" then to = tonumber(to) end
       local content = row.content
       if from == nil or to == nil or type(content) ~= "string" then
         skipped = skipped + 1
       else
         local text = clean(content)
-        if string.len(text) > 0 then
-          lines[#lines + 1] = { text = text, startMs = math.floor(from * 1000) }
+        if text ~= "" then
+          lines[#lines + 1] = { text = text, startMs = mfloor(from * 1000) }
         end
       end
     else
@@ -246,22 +261,12 @@ local function lrclib_entry(title, artist, duration)
   return nil
 end
 
--- bvid 或 bvid:cid 由宿主以 MusicId.value 传入.
-function M.lyrics(id)
-  local bvid, cid = ids.parse(id)
-
-  local ok, view = pcall(http.get, "/x/web-interface/view", { bvid = bvid })
-  if not ok then error(view, 0) end
-  if type(view.data) ~= "table" then errors.throw("transient") end
-  local data = view.data
-
-  local lines = subtitle_lines(bvid, cid, view)
-  if lines ~= nil then return { { synced = true, lines = lines } } end
-
+local function view_meta(data, cid)
   -- 兜底用"这一 P 的标题"而不是合集标题, 否则多 P 视频会拿第一 P 的歌名去搜.
   local title = util.text(data.title)
+  local part_cid = cid
+  local pages = util.list(data.pages)
   if cid ~= "" then
-    local pages = util.list(data.pages)
     for index = 1, #pages do
       if util.text(pages[index].cid) == cid then
         local part = util.text(pages[index].part)
@@ -269,9 +274,55 @@ function M.lyrics(id)
         break
       end
     end
+  elseif #pages > 0 then
+    part_cid = util.text(pages[1].cid)
   end
   local owner = type(data.owner) == "table" and data.owner or {}
-  local entry = lrclib_entry(title, util.text(owner.name), util.number(data.duration, 0))
+  return title, util.text(owner.name), util.number(data.duration, 0), part_cid
+end
+
+-- bvid 或 bvid:cid 由宿主以 MusicId.value 传入.
+function M.lyrics(id)
+  local bvid, cid = ids.parse(id)
+
+  -- C2: 用户在插件设置选择 "lrclib_first" 时先查 LRCLIB 音乐歌词，未命中或
+  -- 暂不可用再回退 B 站站内字幕；默认 "auto" 保持原有 B 站字幕主源路径不变。
+  if store.lyrics_source() == "lrclib_first" then
+    local ok, view = pcall(http.view, bvid)
+    if not ok then error(view, 0) end
+    if type(view.data) ~= "table" then errors.throw("transient") end
+    local title, artist, duration, part_cid = view_meta(view.data, cid)
+    local ok_lrc, entry = pcall(lrclib_entry, title, artist, duration)
+    if ok_lrc and entry ~= nil then return { entry } end
+    local lines = subtitle_lines(bvid, part_cid)
+    if lines ~= nil then return { { synced = true, lines = lines } } end
+    errors.throw("transient")
+  end
+
+  -- N3: 已知 cid 时跳过前置 view，直接查 /x/player/wbi/v2 字幕主源；
+  -- 仅在未知 cid 或无字幕需要走 lrclib 兜底时才读取共享 view_cache。
+  local view = nil
+  local part_cid = cid
+  if part_cid == "" then
+    local ok, v = pcall(http.view, bvid)
+    if not ok then error(v, 0) end
+    if type(v.data) ~= "table" then errors.throw("transient") end
+    view = v
+    local pages = util.list(view.data.pages)
+    if #pages > 0 then part_cid = util.text(pages[1].cid) end
+  end
+
+  local lines = subtitle_lines(bvid, part_cid)
+  if lines ~= nil then return { { synced = true, lines = lines } } end
+
+  if view == nil then
+    local ok, v = pcall(http.view, bvid)
+    if not ok then error(v, 0) end
+    if type(v.data) ~= "table" then errors.throw("transient") end
+    view = v
+  end
+  local title, artist, duration = view_meta(view.data, cid)
+  local entry = lrclib_entry(title, artist, duration)
   if entry ~= nil then return { entry } end
 
   -- Both sources answered and neither has lyrics. See the header: an empty
@@ -284,7 +335,8 @@ function M.lyrics(id)
   -- payload has neither timed lyrics nor pureMusic), but 2.0.210 does, and the
   -- shell it writes carries no `savedAt` field — so 2.0.300's 24 h TTL can
   -- never expire it, and the track is stuck on "instrumental" for good.
-  -- minAppVersion is 2.0.210, so that is the behaviour that decides.
+  -- In 2.1.300 Catalog.lyricsFor (catalog.dart:1231) also disk-caches empty
+  -- GatewayLyrics() for 7 days, so keeping code 70 remains the right answer.
   errors.throw("transient")
 end
 

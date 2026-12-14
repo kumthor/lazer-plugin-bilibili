@@ -4,6 +4,17 @@ local util = require("bili.util")
 
 local M = {}
 
+local type = type
+local tostring = tostring
+local mfloor = math.floor
+local text_of = util.text
+local num_of = util.number
+local opt_num = util.opt_number
+local clean_title = util.clean_title
+local image_of = util.image
+local parse_duration = util.parse_duration
+local fit_label = util.fit_label
+
 -- 专辑名的**总**显示列预算（标题 + ` · N P` 后缀一起算）。
 --
 -- 两处构造点（本文件的 `M.song` 与 `catalog.album_songs`）必须用同一个数，
@@ -19,7 +30,8 @@ local M = {}
 M.ALBUM_LABEL_COLUMNS = 32
 
 function M.artist(mid, name)
-  return { id = util.text(mid), name = util.clean_title(name) }
+  local id = type(mid) == "string" and mid or text_of(mid)
+  return { id = id, name = clean_title(name) }
 end
 
 -- 搜索结果里的 UP 主行。字段名与 bili_user 对齐；albumCount 必须是 0，
@@ -27,10 +39,10 @@ end
 function M.artist_row(row)
   if type(row) ~= "table" then row = {} end
   return {
-    id = util.text(row.mid),
-    name = util.clean_title(row.uname),
-    coverUrl = util.image(row.upic),
-    description = util.text(row.usign),
+    id = text_of(row.mid),
+    name = clean_title(row.uname),
+    coverUrl = image_of(row.upic),
+    description = text_of(row.usign),
     albumCount = 0,
   }
 end
@@ -38,14 +50,14 @@ end
 -- UP 主详情（宿主的 artist op）。B站没有"歌手专辑"概念，UP 投稿走 artistSongs，
 -- 这里只回填名字/头像，albumCount 保持 0，避免歌手页渲染出不存在的专辑条目。
 function M.artist_detail(mid, card)
-  card = type(card) == "table" and card or {}
-  local name = util.clean_title(util.field(card, "name", "uname"))
+  if type(card) ~= "table" then card = {} end
+  local name = clean_title(card.name or card.uname)
   if name == "" then name = "B站用户" end
   return {
-    id = util.text(mid),
+    id = text_of(mid),
     name = name,
-    coverUrl = util.image(util.field(card, "face")),
-    description = util.text(util.field(card, "sign")),
+    coverUrl = image_of(card.face),
+    description = text_of(card.sign),
     albumCount = 0,
   }
 end
@@ -55,42 +67,53 @@ end
 -- (`bvid:cid`) instead of letting the row's bvid decide.
 function M.song(item, overrides)
   if type(item) ~= "table" then item = {} end
-  overrides = overrides or {}
-  local bvid = util.text(util.field(item, "bvid", "bv_id"))
-  if bvid == "" then bvid = util.text(overrides.bvid) end
-  local mid = util.field(item, "mid")
-  if mid == nil then
+  local bvid_raw = item.bvid or item.bv_id
+  local bvid = type(bvid_raw) == "string" and bvid_raw or text_of(bvid_raw)
+  if bvid == "" and overrides ~= nil then bvid = text_of(overrides.bvid) end
+
+  local mid = item.mid
+  local author = item.author
+  if mid == nil or author == nil then
     local owner = item.owner
-    if type(owner) == "table" then mid = owner.mid end
+    if type(owner) == "table" then
+      if mid == nil then mid = owner.mid end
+      if author == nil then author = owner.name end
+    end
   end
-  local author = util.field(item, "author")
-  if author == nil then
-    local owner = item.owner
-    if type(owner) == "table" then author = owner.name end
-  end
-  local cover = util.image(util.field(item, "pic", "cover"))
-  if cover == nil then cover = util.image(overrides.cover) end
+
+  local cover = image_of(item.pic or item.cover)
+  if cover == nil and overrides ~= nil then cover = image_of(overrides.cover) end
+
   -- 各接口时长字段不统一：search/view 用 duration，UP 投稿 vlist 用
   -- length（"MM:SS"），部分接口给 duration_seconds（秒）。统一按字符串/秒
   -- 交给 parse_duration，避免把秒再乘一次 1000。
-  local duration = util.field(item, "duration", "length")
-  if duration == nil then duration = util.field(item, "duration_seconds") end
-  local duration_ms = util.parse_duration(duration)
+  local duration = item.duration or item.length or item.duration_seconds
+  local duration_ms = parse_duration(duration)
   -- An explicit override wins: a caller that resolved one part knows the part's
   -- duration, while the row's `duration` is the whole collection.
-  local forced = util.opt_number(overrides.durationMs)
-  if forced ~= nil then
-    duration_ms = forced
-  elseif duration_ms == 0 then
-    duration_ms = util.number(overrides.durationMs, 0)
+  if overrides ~= nil and overrides.durationMs ~= nil then
+    local forced = opt_num(overrides.durationMs)
+    if forced ~= nil then
+      duration_ms = forced
+    elseif duration_ms == 0 then
+      duration_ms = num_of(overrides.durationMs, 0)
+    end
   end
-  local id = util.text(overrides.id)
-  if id == "" then id = bvid end
+
+  local id = overrides ~= nil and overrides.id or nil
+  if type(id) ~= "string" or id == "" then
+    id = id ~= nil and text_of(id) or ""
+    if id == "" then id = bvid end
+  end
+
   -- 标题只清一次、两处复用：`albumName` 也要这串字，各行再清一遍就会在
   -- 40 行/桶的预算上多付一次全扫（catalog.lua:36-51 的 408 悬崖）。
-  local base_title = util.clean_title(util.field(item, "title"))
-  local title = util.text(overrides.title)
-  if title == "" then title = base_title end
+  local base_title = clean_title(item.title)
+  local title = overrides ~= nil and overrides.title or nil
+  if type(title) ~= "string" or title == "" then
+    title = title ~= nil and text_of(title) or ""
+    if title == "" then title = base_title end
+  end
 
   -- 专辑名 = 视频标题 · N P。T13/D3。
   --
@@ -114,10 +137,11 @@ function M.song(item, overrides)
   -- 因此 `parts == 1` 与 `parts == nil` 走同一条分支（纯标题）。区别只在于
   -- 前者是"确认只有 1 P"，后者是"不知道有几 P"——**两者的显示相同，是因为
   -- 两者的用户动作相同**（都不需要去专辑页挑 P），不是因为把未知当成 1。
-  local parts = util.opt_number(overrides.parts)
-  if parts == nil then parts = util.opt_number(util.field(item, "videos")) end
+  local raw_parts = overrides ~= nil and overrides.parts or nil
+  if raw_parts == nil then raw_parts = item.videos end
+  local parts = type(raw_parts) == "number" and mfloor(raw_parts) or opt_num(raw_parts)
   if parts ~= nil and parts < 1 then parts = nil end
-  local leave_album_blank = overrides.leaveAlbumBlank == true
+  local leave_album_blank = overrides ~= nil and overrides.leaveAlbumBlank == true
   -- 标题裁剪（T13/T02）：宿主用 `maxLines:1 + overflow:ellipsis` 渲染整串
   -- （player_controls_bar.dart:131、desktop_now_playing.dart:532），省略号加在
   -- **整串末尾**。B站标题动辄 50 列以上，` · N P` 会被整段吃掉，入口又变回
@@ -153,17 +177,19 @@ function M.song(item, overrides)
     local album_base = base_title
     if album_base == "" then album_base = "B站视频" end
     if parts ~= nil and parts > 1 then
-      album_name = util.fit_label(album_base,
-                                  " · " .. tostring(parts) .. " P",
-                                  M.ALBUM_LABEL_COLUMNS)
+      album_name = fit_label(album_base,
+                             " · " .. tostring(parts) .. " P",
+                             M.ALBUM_LABEL_COLUMNS)
     else
       album_name = album_base
     end
   end
+  local artist_id = type(mid) == "string" and mid or text_of(mid)
+  local artist_name = clean_title(author)
   return {
     id = id,
     title = title,
-    artists = { M.artist(mid, author) },
+    artists = { { id = artist_id, name = artist_name } },
     albumId = bvid,
     albumName = album_name,
     coverUrl = cover,
@@ -189,15 +215,15 @@ end
 -- read from the folder: the payload carries no owner field at all.
 function M.playlist(folder, is_favorites, cover_override, mid)
   if type(folder) ~= "table" then folder = {} end
-  local id = util.field(folder, "media_id", "id")
-  local cover = util.image(cover_override)
-  if cover == nil then cover = util.image(util.field(folder, "cover", "pic")) end
-  local owner = util.text(mid)
+  local id = folder.media_id or folder.id
+  local cover = image_of(cover_override)
+  if cover == nil then cover = image_of(folder.cover or folder.pic) end
+  local owner = text_of(mid)
   return {
-    id = tostring(util.number(id, 0)),
-    name = util.text(util.field(folder, "title", "name")),
+    id = tostring(num_of(id, 0)),
+    name = text_of(folder.title or folder.name),
     coverUrl = cover,
-    songCount = util.number(util.field(folder, "media_count", "songCount"), 0),
+    songCount = num_of(folder.media_count or folder.songCount, 0),
     isFavorites = is_favorites == true,
     writable = owner ~= "",
     owner = owner ~= "" and owner or nil,
@@ -212,20 +238,20 @@ function M.comment(item)
   local content = item.content
   local message
   if type(content) == "table" then
-    message = util.text(content.message)
+    message = text_of(content.message)
   else
-    message = util.text(content)
+    message = text_of(content)
   end
-  if message == "" then message = util.text(item.message) end
+  if message == "" then message = text_of(item.message) end
   return {
-    id = util.text(util.field(item, "rpid", "id")),
+    id = text_of(item.rpid or item.id),
     content = message,
-    author = util.text(member.uname),
-    authorId = tostring(util.number(member.mid, 0)),
-    avatarUrl = util.image(member.avatar),
-    time = util.number(item.ctime, 0),
+    author = text_of(member.uname),
+    authorId = tostring(num_of(member.mid, 0)),
+    avatarUrl = image_of(member.avatar),
+    time = num_of(item.ctime, 0),
     liked = item.liked == true,
-    likedCount = util.number(item.like, 0),
+    likedCount = num_of(item.like, 0),
     replies = {},
   }
 end

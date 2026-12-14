@@ -1,6 +1,6 @@
 # 哔哩哔哩（Lazer Lua 插件）
 
-把 B 站当作曲库：搜索、播放、歌词、收藏夹、排行榜、热门、相关推荐、UP 主投稿、评论、多分 P、扫码 / Cookie 登录。改编自 BiliMusic 的接口实现，运行于 Lazer v2.0.210 的 Lua 插件宿主。
+把 B 站当作曲库：搜索、播放、歌词、收藏夹、排行榜、热门、相关推荐、UP 主投稿、评论、多分 P、扫码 / Cookie 登录。改编自 BiliMusic 的接口实现，运行于 Lazer v2.1.300 的 Lua 插件宿主（扩展 API 全部 `type` + `pcall` 守卫）。
 
 ## 安装
 
@@ -131,13 +131,21 @@ subscribed = !writable && id != personal.id
 - 分 P 入口覆盖热门流与全站排行里的多 P 视频（按行的 `videos > 1` 判定，分类本身**零请求**；每个多 P 候选再发一次 `view` 取它自己的标题/封面与精确 P 数，上限 16 次，6 h 缓存）。**热门与榜单都没有多 P 视频时**该区块为空。
 - UP 主页投稿在插件内自动翻页，单次调用最多 12 页（600 行）；更深的 offset 会返回可重试错误而不是静默截断。首次打开可能需要数秒（684 条实测 6.5 s），之后走宿主 30 分钟缓存。
 - 高频访问可能触发 B 站风控：`-412`/HTTP 412/429 归为限流（`429`），**不自动重试**（插件没有 sleep 能力，立即重试只会加重封禁）；`-352` 是匿名风控，归为可重试的 `70` 而不是"登录失效"。
-- 仅使用宿主 2.1.150 提供的 host API，`minAppVersion=2.1.150`（v0.7.0 起只适配最新宿主）。
+- 仅使用宿主 2.1.300 提供的 host API，`minAppVersion=2.1.300`（v0.8.0 起针对 Lazer 2.1.300 优化，扩展 API 均做 `type` + `pcall` 守卫）。
 
 ## 隐私
 
 Cookie / SESSDATA 仅保存在本插件的 `lua_plugin_data` 存储沙箱，用于维持登录态；不会随错误信息外泄——所有操作失败只返回状态码，不含响应正文、Cookie 或签名 URL。
 
 设备标识（`buvid3`/`buvid4`）同样只存在该沙箱里：它是风控需要的稳定设备态，不是凭据；不持久化的话每次 VM 重建都会换一个新设备号，反而更容易被风控。
+
+## Lazer 2.1.300 新增特性（v0.8.0）
+
+- **收藏夹编辑能力声明（`editPlaylists`）**：适配 2.1.300 新增的 `MusicCapability.editPlaylists` 门控，恢复「添加到自建收藏夹」与「新建单平台歌单」（`removeFromPlaylist` 仍保持 501）。
+- **CDN 拒绝换链与兜底头**：`stream` 提取 DASH `backupUrl` 备用 CDN 列表，15 秒内同曲同音质连续重试优先轮换备用节点（0 额外 `playurl` 请求），耗尽后自动击穿缓存重签；`MEDIA` 补充 `*.bilivideo.com`/`*.bilivideo.cn` 默认 `Referer` 与 `User-Agent`。
+- **私人漫游电台（`radio`）**：对接 2.1.300 首页漫游与 `StationSession` 无限续播引擎，基于 `/x/web-interface/archive/related` 轮换种子推荐。
+- **正在播放页「B站视频信息」入口**：声明 `nowPlaying: true` 插件页，复用 `view_cache` 零额外请求查看当前视频 BV 号、UP 主、分 P 与完整简介，支持 `copy_text` 一键复制视频链接与 BV 号。
+- **可搜索插件设置**：提供「歌词源优先级」（B 站字幕优先 / LRCLIB 音乐歌词优先）与「清理 B 站插件缓存」（保留登录态与偏好）。
 
 信任边界（T6 §3.1）：
 

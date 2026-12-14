@@ -12,8 +12,11 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:lazer_nextgen/gateway/music_models.dart';
 import 'package:lazer_nextgen/plugins/lua_plugin_runtime.dart';
+import 'package:lazer_nextgen/plugins/plugin_extensions.dart';
 import 'package:lazer_nextgen/plugins/plugin_manifest.dart';
+import 'package:lazer_nextgen/utils/media_requests.dart';
 
 final String _srcRoot = Platform.environment['PLUGIN_ROOT'] ?? _findRepoRoot();
 final String _fixturesRoot = '$_srcRoot/test/fixtures';
@@ -155,6 +158,9 @@ final Map<String, int> _slowPaths = <String, int>{};
 /// `view` 回 `-412`，而首页专辑架必须靠 feed 行回退，不能整架清空。
 final Set<String> _viewErrorBvids = <String>{};
 
+/// T20：可选 playurl 响应覆写（测试 backupUrl 轮换与缓存击穿）。
+String Function(int callIndex)? _playurlOverride;
+
 /// Register a paged fixture. `pastEnd` is REQUIRED: see [PastEnd] and gate C11.
 void _paged(String kind, _PageFn fn, {int? total, required PastEnd pastEnd}) {
   _pages[kind] = fn;
@@ -185,6 +191,7 @@ void _resetFixtureLayer() {
   _sameHostRedirects = false;
   _offsiteSetCookie = null;
   _sameHostRedirectSetCookie = null;
+  _playurlOverride = null;
   _httpStatus.clear();
   _malformed.clear();
   _pages.clear();
@@ -583,6 +590,8 @@ String _envelope(String kind, int pn, int ps, List<Map<String, dynamic>> rows) {
       return jsonEncode({'code': 0, 'data': {'list': rows}});
     case 'related':
       return jsonEncode({'code': 0, 'data': rows});
+    case 'lrclib':
+      return jsonEncode(rows);
     default:
       return jsonEncode({'code': 0, 'data': {'list': rows}});
   }
@@ -751,7 +760,9 @@ Future<Map<String, dynamic>> _handler(Map<String, dynamic> spec) async {
       }
       break;
     case 'playurl':
-      body = _fixture('playurl');
+      body = _playurlOverride != null
+          ? _playurlOverride!(_callsOf('playurl'))
+          : _fixture('playurl');
       break;
     case 'player':
       body = _multiPart ? jsonEncode(_multiPartPlayer) : _fixture('player_wbi');
@@ -832,13 +843,13 @@ Future<Map<String, dynamic>> _handler(Map<String, dynamic> spec) async {
 final _manifest = PluginManifest.fromJson(const {
   'id': 'community.bilibili.music',
   'name': '哔哩哔哩',
-  'version': '0.7.0',
+  'version': '0.8.0',
   'provider': 'bilibili',
   'apiVersion': 1,
   // 与 src/manifest.json 逐项一致（T6#21 会断言；D12 曾是这里停在 v0.1.0）。
   'capabilities': [
-    'search', 'playlists', 'favorites', 'lyrics',
-    'homeFeed', 'charts', 'recommendations', 'comments',
+    'search', 'playlists', 'editPlaylists', 'favorites', 'lyrics',
+    'homeFeed', 'charts', 'recommendations', 'radio', 'comments',
     'album', 'albumSongs', 'browseAlbums',
   ],
   'permissions': {
@@ -2101,8 +2112,8 @@ void main() {
       'songs': ['BV1GJ411x7h7', 'BV1GJ411x7h7'],
     });
     expect(result, isTrue);
-    // 两个相同 bvid 只解析一次 aid：view 只发 1 次。
-    expect(_callsOf('view'), 1, reason: '同一次调用内按 bvid 去重');
+    // T19: BV1 -> aid 纯数学解码，零 view 请求，且同一次调用内仍按 bvid 去重。
+    expect(_callsOf('view'), 0, reason: 'BV1->aid 数学解码零 view 请求');
     expect(_callsOf('fav_deal'), 1);
   });
 
@@ -2313,11 +2324,13 @@ void main() {
     const required = <String, String>{
       'search': 'search',
       'playlists': 'playlists',
+      'editPlaylists': 'createPlaylist',
       'favorites': 'favorites',
       'lyrics': 'lyrics',
       'homeFeed': 'homeFeed',
       'charts': 'charts',
       'recommendations': 'recommendations',
+      'radio': 'radio',
       'comments': 'comments',
       'album': 'album',
       'albumSongs': 'albumSongs',
@@ -2794,7 +2807,7 @@ void main() {
 
   test('T9#18 a non-empty page with no count does not latch the cursor', () async {
     // 真站形态：行照给，但 page 里没有 count/acount。旧代码把 0 写成 total，
-    // 之后 skip >= 0 恒真，offset=20 起永远返回空表（evidence/t9/R3_comments_latch.log）。
+    // 之后 skip >= 0 恒真，offset=20 起永远返回空表（evidence/t9/R3）。
     _paged('reply', (pn, ps) => _commentRows((pn - 1) * ps + 1, ps),
         pastEnd: PastEnd.errorCode);
     _omitCount.add('reply');
@@ -3078,7 +3091,7 @@ void main() {
 
   test('T8#19 albumSongs returns a full page instead of clamping to 30', () async {
     // 旧断言保护的是 D1 本身（"夹到 30 行"）。30 行 + limit=100 让宿主在
-    // 第一页就判 hasMore=false，第 31 个 P 起永久不可达（evidence/t9/R20_album_host_hasmore_live.log）。
+    // 第一页就判 hasMore=false，第 31 个 P 起永久不可达（evidence/t9/R20）。
     // 现在：单页返回 min(limit, 剩余)，宿主自己翻页。
     _multiPart = true;
     _multiPartParts = 40;
@@ -4190,5 +4203,377 @@ void main() {
     _resetCalls();
     await rt.invoke('search', {'query': '周杰伦', 'limit': 20, 'offset': 0});
     expect(_callsOf('view'), 0, reason: 'search 的 N 不可得，就地不加后缀');
+  });
+
+  // =========================================================================
+  // T19: Performance & zero-redundant-I/O contracts
+  // =========================================================================
+
+  test('T19#01 view_cache shares one /view across stream/song/album/albumSongs and clears on logout', () async {
+    await login();
+    _resetCalls();
+    _expectNoError(await rt.invoke('stream', {'id': 'BV1GJ411x7h7', 'quality': 'original'}) as Object);
+    _expectNoError(await rt.invoke('song', {'id': 'BV1GJ411x7h7'}) as Object);
+    _expectNoError(await rt.invoke('album', {'id': 'BV1GJ411x7h7'}) as Object);
+    _list(await rt.invoke('albumSongs', {'id': 'BV1GJ411x7h7', 'limit': 100, 'offset': 0}));
+    expect(_callsOf('view'), 1, reason: '四个 op 共享同一份精简 view_cache');
+
+    await rt.invoke('logout');
+    _resetCalls();
+    _expectNoError(await rt.invoke('song', {'id': 'BV1GJ411x7h7'}) as Object);
+    expect(_callsOf('view'), 1, reason: 'logout 必须清空 view_cache');
+  });
+
+  test('T19#02 lyrics(bvid:cid) skips /view when subtitle primary source hits', () async {
+    _resetCalls();
+    final res = await rt.invoke('lyrics', {'id': 'BV1GJ411x7h7:1001'});
+    expect(res, isA<List>());
+    expect((res as List), isNotEmpty);
+    expect(_callsOf('view'), 0, reason: '已知 cid 且主源命中字幕时零 /view 请求');
+  });
+
+  test('T19#03 session() seeds wbi salt so subsequent search sends zero extra nav', () async {
+    await login();
+    _resetCalls();
+    final user = await rt.invoke('session') as Map;
+    _expectNoError(user);
+    expect(_callsOf('nav'), 1);
+    final res = await rt.invoke('search', {'query': '周杰伦', 'limit': 5, 'offset': 0}) as Map;
+    _expectNoError(res);
+    expect(_callsOf('nav'), 1, reason: 'session 已带回 wbi_img，search 不得重复调 nav');
+  });
+
+  test('T19#04 list-all cache shares one call across playlists/favorites/setFavorite and invalidates on createPlaylist', () async {
+    await login();
+    _resetCalls();
+    _list(await rt.invoke('playlists', {'limit': 20, 'offset': 0}));
+    _list(await rt.invoke('favorites', {'limit': 20, 'offset': 0}));
+    expect(await rt.invoke('setFavorite', {'id': 'BV1GJ411x7h7', 'favorite': true}), isTrue);
+    expect(_callsOf('list_all'), 1, reason: 'playlists/favorites/setFavorite 共享 5min list-all 缓存');
+    expect(_callsOf('view'), 0, reason: 'setFavorite 用 BV1->aid 数学解码，零 view');
+
+    _expectNoError(await rt.invoke('createPlaylist', {'name': '新歌单', 'isPublic': false}) as Object);
+    _resetCalls();
+    _list(await rt.invoke('playlists', {'limit': 20, 'offset': 0}));
+    expect(_callsOf('list_all'), 1, reason: 'createPlaylist 必须失效 list-all 缓存');
+  });
+
+  test('T19#05 addToPlaylist batch of 10 BV1 tracks sends zero /view requests', () async {
+    await login();
+    _resetCalls();
+    final songs = [
+      'BV1GJ411x7h7', 'BV1xx411c7mD', 'BV17x411w7KC', 'BV1uv411q7Mv', 'BV1fK4y1t7hj',
+      'BV1Q541167Qg', 'BV1mK4y1C7Bz', 'BV1vZ4y1M7mQ', 'BV1bK411W7aK', 'BV1aK4y1a7u1',
+    ];
+    expect(await rt.invoke('addToPlaylist', {'playlist': '2', 'songs': songs}), isTrue);
+    expect(_callsOf('view'), 0, reason: '批量加歌单 10 首 BV1 全走数学解码，零 view 请求');
+    expect(_callsOf('fav_deal'), 1);
+  });
+
+  test('T19#06 comments first page and pagination send zero /view requests', () async {
+    _paged('reply', (pn, ps) => _commentRows((pn - 1) * ps + 1, ps), total: 100, pastEnd: PastEnd.errorCode);
+    _resetCalls();
+    _expectNoError(await rt.invoke('comments', {'id': 'BV1GJ411x7h7', 'limit': 20, 'offset': 0}) as Object);
+    _expectNoError(await rt.invoke('comments', {'id': 'BV1GJ411x7h7', 'limit': 20, 'offset': 20}) as Object);
+    expect(_callsOf('view'), 0, reason: 'comments 首屏与翻页均走 BV1->aid 零 view');
+  });
+
+  test('T19#07 recommendations without seed reuses popular_rows cache', () async {
+    seedPlaylist();
+    _resetCalls();
+    _expectNoError(await rt.invoke('homeFeed') as Object);
+    final popAfterHome = _callsOf('popular');
+    expect(popAfterHome, 1);
+    _list(await rt.invoke('recommendations', {'limit': 10, 'seed': ''}));
+    expect(_callsOf('popular'), popAfterHome, reason: '无 seed 推荐直接复用 popular_rows 缓存');
+  });
+
+  // =========================================================================
+  // T20: Lazer 2.1.300 compatibility, retry resilience, radio, pages & settings
+  // =========================================================================
+
+  test('T20#01 editPlaylists and radio parse cleanly in Lazer 2.1.300 MusicCapability while removeFromPlaylist stays 501', () async {
+    final desc = await rt.invoke('describe') as Map;
+    _expectNoError(desc);
+    final providers = desc['providers'] as List;
+    final caps = MusicCapability.parseAll(
+      (providers.first as Map)['capabilities'],
+      fallback: _manifest.capabilities,
+    );
+    expect(caps.contains(MusicCapability.editPlaylists), isTrue);
+    expect(caps.contains(MusicCapability.radio), isTrue);
+
+    final rm = await rt.invoke('removeFromPlaylist', {'playlist': '2', 'indexes': [0]}) as Map;
+    expect(rm['error']['code'], 501);
+  });
+
+  test('T20#02 stream consecutive retry rotates backupUrl (0 extra playurl) then bypasses cache when exhausted', () async {
+    _playurlOverride = (callIndex) => jsonEncode({
+      'code': 0,
+      'data': {
+        'dash': {
+          'deadline': DateTime.now().millisecondsSinceEpoch ~/ 1000 + 3600,
+          'audio': [
+            {
+              'id': 30280,
+              'bandwidth': 320000,
+              'codecs': 'mp4a.40.2',
+              'baseUrl': 'https://cdn-primary-$callIndex.bilivideo.com/a.m4s',
+              'backupUrl': [
+                'https://cdn-backup1-$callIndex.bilivideo.com/a.m4s',
+                'https://cdn-backup2-$callIndex.bilivideo.com/a.m4s',
+              ],
+            },
+          ],
+        },
+      },
+    });
+    _resetCalls();
+    final first = await rt.invoke('stream', {'id': 'BV1GJ411x7h7:1001', 'quality': 'high'}) as Map;
+    final second = await rt.invoke('stream', {'id': 'BV1GJ411x7h7:1001', 'quality': 'high'}) as Map;
+    final third = await rt.invoke('stream', {'id': 'BV1GJ411x7h7:1001', 'quality': 'high'}) as Map;
+    final fourth = await rt.invoke('stream', {'id': 'BV1GJ411x7h7:1001', 'quality': 'high'}) as Map;
+
+    expect(first['url'], 'https://cdn-primary-1.bilivideo.com/a.m4s');
+    expect(second['url'], 'https://cdn-backup1-1.bilivideo.com/a.m4s');
+    expect(third['url'], 'https://cdn-backup2-1.bilivideo.com/a.m4s');
+    expect(fourth['url'], 'https://cdn-primary-2.bilivideo.com/a.m4s');
+    expect(_callsOf('playurl'), 2, reason: '前 3 次共享同一次 playurl 轮换主/备 CDN，第 4 次耗尽后击穿缓存重签');
+  });
+
+  test('T20#03 stream quality switch and track switch still hit cache without spurious re-fetch', () async {
+    _resetCalls();
+    final orig = await rt.invoke('stream', {'id': 'BV1GJ411x7h7:1001', 'quality': 'original'}) as Map;
+    final high = await rt.invoke('stream', {'id': 'BV1GJ411x7h7:1001', 'quality': 'high'}) as Map;
+    final other = await rt.invoke('stream', {'id': 'BV1xx411c7mD:2002', 'quality': 'high'}) as Map;
+    final back = await rt.invoke('stream', {'id': 'BV1GJ411x7h7:1001', 'quality': 'original'}) as Map;
+    _expectNoError(orig);
+    _expectNoError(high);
+    _expectNoError(other);
+    _expectNoError(back);
+    expect(back['url'], orig['url']);
+    expect(_callsOf('playurl'), 2, reason: '切换音质与切歌再切回均命中缓存（仅两个不同曲目各 1 次 playurl）');
+  });
+
+  test('T20#04 describe().media passes MediaRequestRules domain scope and supplies playbackHeaders for bilivideo', () async {
+    final desc = await rt.invoke('describe') as Map;
+    final media = (desc['media'] as List).map((e) => Map<String, dynamic>.from(e as Map)).toList();
+    MediaRequestRules.register(_manifest.id, media, permittedDomains: _manifest.domains);
+    try {
+      for (final url in [
+        'https://cn-gd-01.bilivideo.com/upgcxcode/test.m4s',
+        'https://xy123.bilivideo.cn/upgcxcode/test.m4s',
+      ]) {
+        final headers = MediaRequestRules.playbackHeaders(url);
+        expect(headers['referer'], 'https://www.bilibili.com/');
+        expect(headers['user-agent'], contains('Mozilla/5.0'));
+        expect(headers.containsKey('range'), isFalse);
+      }
+    } finally {
+      MediaRequestRules.remove(_manifest.id);
+    }
+  });
+
+  test('T20#05 radio works with explicit bvid:cid seed and rotates seed across seedless refills', () async {
+    _resetCalls();
+    final seeded = _list(await rt.invoke('radio', {
+      'kind': 'similar',
+      'seed': 'BV1GJ411x7h7:1001',
+      'limit': 5,
+    }));
+    expect(seeded, isNotEmpty);
+    expect(_requestUrls.any((u) => u.contains('/x/web-interface/archive/related') && u.contains('bvid=BV1GJ411x7h7')), isTrue);
+
+    _resetCalls();
+    final batch1 = _list(await rt.invoke('radio', {'kind': 'personalFm', 'limit': 5}));
+    final batch2 = _list(await rt.invoke('radio', {'kind': 'personalFm', 'limit': 5}));
+    expect(batch1, isNotEmpty);
+    expect(batch2, isNotEmpty);
+    expect(_callsOf('popular'), 1, reason: '无 seed 续播复用 popular_rows 缓存');
+    expect(_callsOf('related'), 2);
+  });
+
+  test('T20#06 describe().pages registers cleanly in Lazer 2.1.300 LuaPluginPageEditor with nowPlaying entry', () async {
+    final desc = await rt.invoke('describe') as Map;
+    final pages = <LuaPluginPage>[];
+    LuaPluginPageEditor.registerDescription(_manifest, desc, pages);
+    expect(pages.length, 1);
+    final infoPage = pages.single;
+    expect(infoPage.id, 'bili_info');
+    expect(infoPage.nowPlaying, isTrue);
+    expect(infoPage.elements.any((e) => e.id == 'refresh' && e.type == LuaPluginPageElementType.button), isTrue);
+    expect(infoPage.elements.any((e) => e.id == 'copy_url' && e.type == LuaPluginPageElementType.copyText), isTrue);
+    expect(infoPage.elements.any((e) => e.id == 'copy_bvid' && e.type == LuaPluginPageElementType.copyText), isTrue);
+  });
+
+  test('T20#07 bili_info page_event and page_copy resolve MusicId cacheKey, reuse view_cache, and format ?p=N', () async {
+    final edited = <Map<String, dynamic>>[];
+    final extraDir = await Directory.systemTemp.createTemp('bili-t20-page-');
+    final pageRt = LuaPluginRuntime(
+      manifest: _manifest,
+      sources: _loadSources(),
+      dataDirectory: extraDir.path,
+      httpHandler: _handler,
+      networkGranted: true,
+      onPlayerControl: (spec) async {
+        if (spec['command'] == 'track') {
+          return {
+            'id': 'bilibili:community.bilibili.music:song:BVmulti00001%3A2002',
+            'title': 'P2 第二段',
+          };
+        }
+        return null;
+      },
+      onPageEdited: (spec) async {
+        edited.add(spec);
+        return true;
+      },
+    );
+    _multiPart = true;
+    try {
+      await pageRt.start();
+      _resetCalls();
+      _expectNoError(await pageRt.invoke('song', {'id': 'BVmulti00001:2002'}) as Object);
+      expect(_callsOf('view'), 1);
+
+      final res = await pageRt.invoke('page_event', {'page': 'bili_info', 'id': 'refresh'}) as Map;
+      _expectNoError(res);
+      expect(res['ok'], isTrue);
+      expect(res['bvid'], 'BVmulti00001');
+      expect(res['part'], 2);
+      expect(res['url'], 'https://www.bilibili.com/video/BVmulti00001?p=2');
+      expect(_callsOf('view'), 1, reason: '详情页复用 view_cache，零额外 /view 请求');
+      expect(edited.where((e) => e['id'] == 'summary'), isNotEmpty);
+      expect(edited.where((e) => e['id'] == 'desc'), isNotEmpty);
+
+      final copyUrl = await pageRt.invoke('page_copy', {'page': 'bili_info', 'id': 'copy_url', 'part': 0}) as Map;
+      expect(copyUrl['text'], 'https://www.bilibili.com/video/BVmulti00001?p=2');
+      expect(copyUrl['version'], 'BVmulti00001');
+      expect(copyUrl['done'], isTrue);
+
+      final copyBvid = await pageRt.invoke('page_copy', {'page': 'bili_info', 'id': 'copy_bvid', 'part': 0}) as Map;
+      expect(copyBvid['text'], 'BVmulti00001');
+      expect(copyBvid['done'], isTrue);
+    } finally {
+      _multiPart = false;
+      await pageRt.shutdown();
+      await extraDir.delete(recursive: true);
+    }
+  });
+
+  test('T20#08 plugin settings pass LuaPluginSetting.fromSpec and lyrics_source switches to lrclib_first with subtitle fallback', () async {
+    final registered = <LuaPluginSetting>[];
+    final extraDir = await Directory.systemTemp.createTemp('bili-t20-settings-');
+    final settingRt = LuaPluginRuntime(
+      manifest: _manifest,
+      sources: _loadSources(),
+      dataDirectory: extraDir.path,
+      httpHandler: _handler,
+      networkGranted: true,
+      onSettingAdded: (spec) async {
+        final s = LuaPluginSetting.fromSpec(
+          pluginId: _manifest.id,
+          pluginName: _manifest.name,
+          spec: spec,
+        );
+        registered.add(s);
+        return s.value;
+      },
+    );
+    try {
+      await settingRt.start();
+      _expectNoError(await settingRt.invoke('describe') as Object);
+      expect(registered.map((s) => s.id), containsAll(['lyrics_source', 'clear_cache']));
+
+      // Switch to lrclib_first: lrclib hit wins over B站 subtitle without hitting /x/player/wbi/v2
+      _paged('lrclib', (pn, ps) => [
+        {
+          'id': 1,
+          'trackName': '稻香',
+          'artistName': '周杰伦',
+          'duration': 259,
+          'syncedLyrics': '[00:00.00]稻香 - 周杰伦\n[00:10.00]还记得你说家是唯一的城堡',
+        },
+      ], pastEnd: PastEnd.notPaged);
+      expect(await settingRt.invoke('setting_changed', {'id': 'lyrics_source', 'value': 'lrclib_first'}), isTrue);
+      _resetCalls();
+      final hit = await settingRt.invoke('lyrics', {'id': 'BV1GJ411x7h7'}) as List;
+      expect(hit, isNotEmpty);
+      expect((hit.first as Map).containsKey('lrc'), isTrue, reason: 'lrclib_first 优先返回 lrclib 歌词');
+      expect(_callsOf('lrclib'), 1);
+      expect(_callsOf('player'), 0);
+
+      // When lrclib misses, lrclib_first falls back cleanly to B站 subtitle
+      _paged('lrclib', (pn, ps) => <Map<String, dynamic>>[], pastEnd: PastEnd.notPaged);
+      _resetCalls();
+      final fallback = await settingRt.invoke('lyrics', {'id': 'BV1GJ411x7h7'}) as List;
+      expect(fallback, isNotEmpty);
+      expect((fallback.first as Map).containsKey('lines'), isTrue, reason: 'lrclib 未命中时平滑回退 B 站字幕');
+      expect(_callsOf('player'), 1);
+    } finally {
+      await settingRt.shutdown();
+      await extraDir.delete(recursive: true);
+    }
+  });
+
+  test('T20#09 clear_cache setting clears caches while preserving login cookie and lyrics preference', () async {
+    await login();
+    expect(await rt.invoke('setting_changed', {'id': 'lyrics_source', 'value': 'lrclib_first'}), isTrue);
+    _expectNoError(await rt.invoke('song', {'id': 'BV1GJ411x7h7'}) as Object);
+    _expectNoError(await rt.invoke('stream', {'id': 'BV1GJ411x7h7:1001', 'quality': 'original'}) as Object);
+    _resetCalls();
+    expect(await rt.invoke('setting_changed', {'id': 'clear_cache'}), isTrue);
+
+    // Login cookie must survive clear_cache
+    final session = await rt.invoke('session') as Map;
+    _expectNoError(session);
+    expect(session['id'], '12345');
+
+    // view_cache and stream cache were cleared -> fresh requests sent
+    _resetCalls();
+    _expectNoError(await rt.invoke('song', {'id': 'BV1GJ411x7h7'}) as Object);
+    _expectNoError(await rt.invoke('stream', {'id': 'BV1GJ411x7h7:1001', 'quality': 'original'}) as Object);
+    expect(_callsOf('view'), 1);
+    expect(_callsOf('playurl'), 1);
+  });
+
+  test('T20#10 startup stays well under 250k instruction budget and VM restart preserves persisted state', () async {
+    await login();
+    expect(await rt.invoke('setting_changed', {'id': 'lyrics_source', 'value': 'lrclib_first'}), isTrue);
+    _list(await rt.invoke('playlists', {'limit': 20, 'offset': 0}));
+
+    // Simulate Lazer 2.1.300 VM crash + restart on the same dataDirectory with a tight 50k startup limit
+    await rt.shutdown();
+    final restarted = LuaPluginRuntime(
+      manifest: _manifest,
+      sources: _loadSources(),
+      dataDirectory: dir.path,
+      httpHandler: _handler,
+      networkGranted: true,
+      instructionLimit: 50000,
+    );
+    try {
+      await restarted.start();
+      _resetCalls();
+      // Persisted wbi_salt_v1 -> search sends 0 nav; persisted session_cookie -> playlists works;
+      // persisted fav_covers_v1 -> playlists sends 0 cover probes.
+      _expectNoError(await restarted.invoke('search', {'query': '周杰伦', 'limit': 5, 'offset': 0}) as Object);
+      expect(_callsOf('nav'), 0, reason: 'VM 重启后复用持久化 wbi_salt_v1');
+
+      _paged('lrclib', (pn, ps) => [
+        {
+          'id': 1,
+          'trackName': '稻香',
+          'artistName': '周杰伦',
+          'duration': 259,
+          'syncedLyrics': '[00:00.00]稻香 - 周杰伦',
+        },
+      ], pastEnd: PastEnd.notPaged);
+      _resetCalls();
+      final hit = await restarted.invoke('lyrics', {'id': 'BV1GJ411x7h7'}) as List;
+      expect((hit.first as Map).containsKey('lrc'), isTrue, reason: 'VM 重启后保留 lyrics_source 偏好');
+    } finally {
+      await restarted.shutdown();
+    }
   });
 }

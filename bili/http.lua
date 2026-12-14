@@ -244,4 +244,75 @@ function M.post(path, form, options)
   return perform(join(options.base or API, path), options, 0)
 end
 
+-- Shared projected /x/web-interface/view cache (N2).
+-- Playing one track used to hit /view 5-7 times across stream, song (hydrate),
+-- lyrics, album, albumSongs and comments. Projecting only the fields consumers
+-- read keeps memory tiny while sharing one network RTT across all callers.
+local VIEW_TTL_MS = 10 * 60 * 1000
+local VIEW_LIMIT = 32
+local view_cache = {}
+local view_order = {}
+
+local function reset_view_cache()
+  view_cache = {}
+  view_order = {}
+end
+
+store.on_reset(reset_view_cache)
+store.on_cache_clear(reset_view_cache)
+
+local function project_view(body)
+  local data = type(body) == "table" and type(body.data) == "table" and body.data or {}
+  local raw_owner = type(data.owner) == "table" and data.owner or nil
+  local owner = raw_owner ~= nil and { mid = raw_owner.mid, name = raw_owner.name } or nil
+  local raw_pages = type(data.pages) == "table" and data.pages or {}
+  local pages = {}
+  for index = 1, #raw_pages do
+    local p = raw_pages[index]
+    if type(p) == "table" then
+      pages[#pages + 1] = {
+        cid = p.cid,
+        page = p.page,
+        part = p.part,
+        duration = p.duration,
+      }
+    end
+  end
+  return {
+    code = 0,
+    data = {
+      bvid = data.bvid,
+      aid = data.aid,
+      title = data.title,
+      pic = data.pic,
+      cover = data.cover,
+      desc = data.desc,
+      duration = data.duration,
+      videos = data.videos,
+      owner = owner,
+      pages = pages,
+    },
+  }
+end
+
+function M.view(bvid)
+  local key = util.text(bvid)
+  if key == "" then return M.get("/x/web-interface/view", { bvid = key }) end
+  local entry = view_cache[key]
+  if entry ~= nil and host.now() - entry.at < VIEW_TTL_MS then
+    return entry.body
+  end
+  local body = M.get("/x/web-interface/view", { bvid = key })
+  local projected = project_view(body)
+  if view_cache[key] == nil then
+    view_order[#view_order + 1] = key
+    while #view_order > VIEW_LIMIT do
+      local oldest = table.remove(view_order, 1)
+      view_cache[oldest] = nil
+    end
+  end
+  view_cache[key] = { body = projected, at = host.now() }
+  return projected
+end
+
 return M

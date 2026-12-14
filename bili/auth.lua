@@ -7,6 +7,7 @@
 -- real first-class path now. The empty-cookie -> 800 branch below is kept only
 -- as a defensive guard, not as the expected flow.
 local http = require("bili.http")
+local wbi = require("bili.wbi")
 local store = require("bili.store")
 local util = require("bili.util")
 local errors = require("bili.errors")
@@ -46,6 +47,7 @@ function M.session()
     -- for a dropped connection.
     errors.throw("transient")
   end
+  wbi.seed_from_nav(body)
   local user, mid = profile_of(body)
   if user == nil then errors.throw("auth") end
   store.user = user

@@ -2,7 +2,7 @@
 
 把 **B 站当作曲库**的 [Lazer](https://github.com/chuxuehaocai/Lazer) Lua 插件：搜索、播放、歌词、收藏夹、排行榜、热门、相关推荐、UP 主投稿、评论、多分 P、扫码 / Cookie 登录。
 
-纯 Lua 实现，无原生依赖，打包体积约 **77 KB**（15 个文件），运行在 Lazer 的隔离 Lua 插件沙箱里。
+纯 Lua 实现，无原生依赖，打包体积约 **78 KB**（15 个文件），运行在 Lazer 的隔离 Lua 插件沙箱里。
 
 ---
 
@@ -15,7 +15,11 @@
 - **发现**：首页热门、全站排行、相关推荐、UP 主投稿（自动翻页读全）、评论区（最新 / 热门双桶）。首页「为你推荐的新发行」自 v0.7.0 起读 playlist 歌单式长音频深池，每次宿主重调随机换 16 格（见下）。
 - **多分 P**：`homeFeed.albums` / `albums` 暴露多 P 视频，`albumSongs` 列出各 P，曲目身份为 `bvid:cid`。首页专辑架只收**音乐区**（`pid_v2 == 1003`），单 P 投稿也是一个「1 首歌的专辑」。
 - **分 P 入口可见**：专辑名是 `视频标题 · N P`（N ≥ 2 才加后缀），所以正在播放页那一行就能看出这支视频有几 P、该不该点进专辑页。标题按 32 列整串预算裁剪，后缀永远不被宿主的末尾省略号吃掉。
-- **收藏**：本人收藏夹、默认收藏夹喜欢列表、加/取消喜欢、添加到歌单、新建歌单（`csrf=bili_jct`）。
+- **收藏与歌单编辑**：本人收藏夹、默认收藏夹喜欢列表、加/取消喜欢、添加到歌单、新建歌单（`csrf=bili_jct`）。v0.8.0 起声明 `editPlaylists`，对齐 2.1.300 新增的能力门控——不声明时「添加到歌单」会把自建收藏夹全部隐藏、「新建单平台歌单」置灰。
+- **私人漫游（`radio`）**：对接 2.1.300 的 `StationSession` 无限续播，支持显式 `bvid:cid` 种子，无种子时用热门行轮换；同一次续播复用 `popular_rows` 缓存。
+- **CDN 拒绝换链**：`stream` 收集 DASH `backupUrl` 备用节点，15 秒内对同一 `(曲目, 音质)` 的连续重试按 `主链 → backup[1] → backup[2]` 轮换（0 额外 `playurl` 请求），备链耗尽才击穿缓存重签。
+- **正在播放页「B站视频信息」**：`nowPlaying: true` 插件页，复用 `view_cache`（0 额外 `/view`）显示当前视频的 BV 号、UP 主、分 P 与完整简介，可一键复制 `?p=N` 链接或 BV 号。
+- **可搜索插件设置**：歌词源优先级（B 站字幕优先 / LRCLIB 优先）与清理缓存（保留登录态与偏好）。
 - **错误归一**：上游错误码统一映射成宿主可读状态，失败只回状态码，不泄露响应正文 / Cookie / 签名 URL。
 
 ---
@@ -50,15 +54,16 @@ node tools/build.js        # 产出 dist/community.bilibili.music.zip + SHA-256
 
 ## 🧩 操作契约
 
-插件入口返回 `call(operation, args)`，实现了 Lazer v2.0.210 提供的以下操作：
+插件入口返回 `call(operation, args)`，实现了 Lazer v2.1.300 提供的以下操作：
 
 | 分类 | 操作 |
 | :--- | :--- |
 | 元信息 | `describe` |
 | 登录 | `qrKey` / `qrUrl` / `qrCheck`（800/801/802/803） / `loginCookie` / `session` / `logout` |
-| 曲库 | `search` / `song` / `stream` / `lyrics` / `homeFeed` / `charts` / `recommendations` / `comments` |
+| 曲库 | `search` / `song` / `stream` / `lyrics` / `homeFeed` / `charts` / `recommendations` / `radio` / `comments` |
 | 歌单 | `playlists` / `playlistSongs` / `favorites` / `setFavorite` / `addToPlaylist` / `createPlaylist` / `artist` / `artistSongs` / `artistAlbums` |
 | 多 P | `albumSongs` |
+| 插件页 / 设置 | `page_event` / `page_copy` / `setting_changed` |
 
 错误码归一：`-101/-400/401/301/302 → 40 → HTTP 401`；`-352 → 70`（可重试的匿名风控）；`-412/412 → 429`（风控限流）；未知 op 返回结构化 `error` 而不崩。
 
@@ -104,18 +109,18 @@ bili/wbi.lua         WBI salt 缓存与签名（w_rid = md5(query + salt)，注�
 bili/models.lua      响应 → 客户端模型映射
 bili/auth.lua        session / 扫码 / Cookie 登录 / logout
 bili/pager.lua       统一分页器：远端聚合、本地切片、跳页、游标
-bili/catalog.lua     搜索、详情、歌单、发现、评论、封面回填、专辑候选
-bili/stream.lua      playurl → 音质选择 + Referer 头
-bili/lyrics.lua      字幕三步主源 → lines[]，lrclib 兜底
+bili/catalog.lua     搜索、详情、歌单、发现、评论、漫游电台、信息页、封面回填、专辑候选
+bili/stream.lua      playurl → 音质选择 + backupUrl 轮换 + Referer 头
+bili/lyrics.lua      字幕三步主源 → lines[]，lrclib 兜底（可按设置换优先级）
 ```
 
-实现中遇到的关键宿主约束（残版 Lua 5.3、250 000 指令预算、只有 14 个 host API）与踩坑结论，见 [docs/implementation.md](docs/implementation.md)。
+实现中遇到的关键宿主约束（残版 Lua 5.3、250 000 指令预算、2.1.300 的扩展 API 全部要 `type` + `pcall` 守卫）与踩坑结论，见 [docs/implementation.md](docs/implementation.md)。
 
 ---
 
 ## ✅ 测试
 
-离线契约测试共 **177 个 test**：用 `LuaPluginRuntime` 加载真实的 `manifest.json` + `*.lua`，把确定性 JSON fixture 从 `httpHandler` 喂进去，全程不联网。
+离线契约测试共 **183 个 test**：用 `LuaPluginRuntime` 加载真实的 `manifest.json` + `*.lua`，把确定性 JSON fixture 从 `httpHandler` 喂进去，全程不联网。
 
 ```bash
 # 本仓库没有 pubspec.yaml，借 Lazer 源码树的 flutter 环境跑：
@@ -130,16 +135,17 @@ PLUGIN_ROOT=/path/to/lazer-plugin-bilibili flutter test test/plugin_contract_tes
 - fixture 使用真站字段与真实末端行为（越界页的 `media_count: 0`、短页、缺 `count` 的非空页）；
 - 每个测试独立 VM 与独立存储，消除状态串联；
 - 负向控制：把 `chart_raw` 换回 `chart_rows`、把页长夹回 30、给白名单加回 `21`、取消随机、取消 16 上限，必须让一组断言变红，证明那些结构确实承重（T18 共 5 条，读数见 [NEGATIVE-CONTROLS.log](evidence/t18/NEGATIVE-CONTROLS.log)）；
-- 真站重载荷门：`T18#09` 把 85 行真站 playlist 深池（[playlist_pool_capture.json](evidence/t18/playlist_pool_capture.json)）原样喂进 `homeFeed`，要求仍出 16 格而不是 408 —— 轻量 fixture 测不出预算墙。
+- 真站重载荷门：`T18#09` 把 85 行真站 playlist 深池（[playlist_pool_capture.json](evidence/t18/playlist_pool_capture.json)）原样喂进 `homeFeed`，要求仍出 16 格而不是 408 —— 轻量 fixture 测不出预算墙；
+- 宿主模型直连：T20 的 10 条用例调用 Lazer 2.1.300 的真实 `MusicCapability.parseAll`、`MediaRequestRules`、`LuaPluginPageEditor`、`LuaPluginSetting.fromSpec`，验证「宿主会接受并注册」而不只是「插件返回了合法字符串」。
 
 ---
 
 ## ⚠️ 已知限制
 
-- 只取音频流（`m4s` / FLAC），不含视频画面；音质靠 `quality` 参数，v2.0.210 无插件设置页扩展点。
+- 只取音频流（`m4s` / FLAC），不含视频画面；音质靠 `quality` 参数，宿主没有「音质」设置项扩展点。插件设置页只有歌词源优先级与清缓存两项。
 - 搜索单次最多 35 行；`limit > 35` 时宿主会判定末页。
 - 歌词主源依赖登录态；匿名时歌词不可用、UP 主页提示登录。8 小时以上的合集只取前 1200 行。
-- **纯音乐会显示「重试」**：插件从不返回空歌词表。v2.0.210 会把空答复落成不带 `savedAt` 的 `pureMusic:true` 空壳且无法过期，所以「两个源都没有」一律报可重试错误，而不是「纯音乐」。
+- **纯音乐会显示「重试」**：插件从不返回空歌词表。宿主会把空答复落成不带 `savedAt` 的 `pureMusic:true` 空壳且无法过期（2.0.210 实测；`minAppVersion` 现为 2.1.300），所以「两个源都没有」一律报可重试错误，而不是「纯音乐」。
 - UP 投稿接口受平台限制时可能为空列表，此时名字与头像仍正常显示。
 - 高频访问可能触发 B 站风控（`-412`），插件返回结构化错误，不自动重试。
 - 搜索页仍是 4 个 tab，其中专辑 / 歌单为空——B 站没有对应「专辑」层，收成 2 tab 需要改宿主 UI。
@@ -149,6 +155,7 @@ PLUGIN_ROOT=/path/to/lazer-plugin-bilibili flutter test test/plugin_contract_tes
 - **搜索 / 收藏夹行的专辑列在宽屏下留空**：这两类行拿不到 P 数，写纯标题又会让播放页丢掉后缀，所以留空交给播放时补。宽屏（≥940px）列表里那一列因此变空白——原本它与标题列逐字重复。
 - **桌面首页没有手动「强制刷新」按钮**：宿主 `refreshHome(force:true)` 只绑在错误重试、登录、TV 版，冷启动会命中宿主磁盘 20 min 缓存。契约测试 T18#06 已确定性证明「同一池连续两次抽 16 集合不同」，但要「TTL 内任意刷新换批」需宿主加桌面 force 入口（插件侧不动宿主）。
 - **货架标题「为你推荐的新发行」与 playlist 内容语义不符**：标题由宿主硬编码，插件不能改名或新增货架。
+- **`minAppVersion` 是 2.1.300**：v0.8.0 起声明 `editPlaylists` / `radio` 并注册插件页与设置，这些扩展点在 2.1.150 上不存在（全部走 `type` + `pcall` 守卫，旧宿主不会崩，但对应功能不可用）。要回到 2.1.150 只能回退到 v0.7.1。
 
 ---
 

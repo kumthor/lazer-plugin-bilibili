@@ -5,6 +5,7 @@
 -- CJK keywords and punctuation-laden queries.
 local http = require("bili.http")
 local errors = require("bili.errors")
+local store = require("bili.store")
 
 local M = {}
 
@@ -15,73 +16,125 @@ local MIX = {
 
 -- The salt is derived from the two nav keys. It is stable for days, but not
 -- forever: Bili rotates wbi_img, and a stale salt yields -403 on every signed
--- endpoint with no other symptom. 30 minutes bounds that without refreshing on
--- every request (frequent nav calls are themselves a risk-control signal).
+-- endpoint with no other symptom. 30 minutes in memory and 6 hours persisted
+-- avoids redundant nav calls on cold start / VM rebuild, while -403 invalidates
+-- and refreshes immediately.
 local SALT_TTL_MS = 30 * 60 * 1000
+local PERSIST_TTL_MS = 6 * 60 * 60 * 1000
+local SALT_STORAGE_KEY = "wbi_salt_v1"
 local SALT_LENGTH = 32
+
+local sfind = string.find
+local sgsub = string.gsub
+local ssub = string.sub
+local slen = string.len
 
 local salt = nil
 local salt_at = 0
 
+local function load_persisted_salt()
+  local raw = host.storage_get(SALT_STORAGE_KEY)
+  if type(raw) ~= "string" then return nil, 0 end
+  local sep = sfind(raw, ":", 1, true)
+  if sep == nil then return nil, 0 end
+  local saved = ssub(raw, 1, sep - 1)
+  local at = tonumber(ssub(raw, sep + 1)) or 0
+  if slen(saved) ~= SALT_LENGTH or at <= 0 then return nil, 0 end
+  if host.now() - at >= PERSIST_TTL_MS then return nil, 0 end
+  return saved, at
+end
+
+local function save_salt(value, now)
+  salt = value
+  salt_at = now
+  host.storage_set(SALT_STORAGE_KEY, value .. ":" .. tostring(math.floor(now)))
+end
+
 -- wbi excludes `!'()*` from the encoded query, then percent-encodes the rest.
+-- Fast path: skip regex when none of the 5 characters are present.
 local function encode(value)
   local text = tostring(value)
-  local out = {}
-  local index = 1
-  local length = string.len(text)
-  while index <= length do
-    local byte = string.byte(text, index)
-    if byte ~= 33 and byte ~= 39 and byte ~= 40 and byte ~= 41 and byte ~= 42 then
-      out[#out + 1] = string.sub(text, index, index)
-    end
-    index = index + 1
+  if sfind(text, "!", 1, true) ~= nil or sfind(text, "'", 1, true) ~= nil or
+     sfind(text, "(", 1, true) ~= nil or sfind(text, ")", 1, true) ~= nil or
+     sfind(text, "*", 1, true) ~= nil then
+    text = sgsub(text, "[!'()*]", "")
   end
-  return host.url_encode(table.concat(out))
+  return host.url_encode(text)
 end
 
 local function basename(url)
-  local cut = string.find(url, "?", 1, true)
-  if cut ~= nil then url = string.sub(url, 1, cut - 1) end
-  local slash = 1
-  local index = 1
-  while index <= string.len(url) do
-    if string.sub(url, index, index) == "/" then slash = index end
-    index = index + 1
+  local cut = sfind(url, "?", 1, true)
+  if cut ~= nil then url = ssub(url, 1, cut - 1) end
+  local slash = 0
+  local pos = 1
+  while true do
+    local next_slash = sfind(url, "/", pos, true)
+    if next_slash == nil then break end
+    slash = next_slash
+    pos = next_slash + 1
   end
-  local name = string.sub(url, slash + 1)
-  local dot = string.find(name, ".", 1, true)
-  if dot ~= nil then name = string.sub(name, 1, dot - 1) end
+  local name = ssub(url, slash + 1)
+  local dot = sfind(name, ".", 1, true)
+  if dot ~= nil then name = ssub(name, 1, dot - 1) end
   return name
+end
+
+local function salt_from_nav(body)
+  local wbi = type(body) == "table" and type(body.data) == "table" and body.data.wbi_img
+  if type(wbi) ~= "table" then return nil end
+  if type(wbi.img_url) ~= "string" or type(wbi.sub_url) ~= "string" then return nil end
+  local key = basename(wbi.img_url) .. basename(wbi.sub_url)
+  if slen(key) < 64 then return nil end
+  local out = {}
+  for index = 1, SALT_LENGTH do
+    local at = MIX[index] + 1
+    out[index] = ssub(key, at, at)
+  end
+  local value = table.concat(out)
+  if slen(value) ~= SALT_LENGTH then return nil end
+  return value
+end
+
+-- Reuse a nav response already fetched by auth.session() so cold start does not
+-- call /x/web-interface/nav twice.
+function M.seed_from_nav(body)
+  local value = salt_from_nav(body)
+  if value ~= nil then
+    save_salt(value, host.now())
+  end
 end
 
 local function fetch_salt()
   -- nav returns -101 when anonymous; that is normal and still carries wbi_img.
   local body = http.get("/x/web-interface/nav", nil, { allow = { 0, -101 } })
-  local wbi = body.data and body.data.wbi_img
-  if type(wbi) ~= "table" then errors.throw("transient") end
-  local key = basename(wbi.img_url) .. basename(wbi.sub_url)
-  if string.len(key) < 64 then errors.throw("transient") end
-  local out = {}
-  for index = 1, SALT_LENGTH do
-    local at = MIX[index] + 1
-    out[index] = string.sub(key, at, at)
-  end
-  local value = table.concat(out)
-  if string.len(value) ~= SALT_LENGTH then errors.throw("transient") end
+  local value = salt_from_nav(body)
+  if value == nil then errors.throw("transient") end
   return value
 end
 
 function M.get_salt()
-  if salt ~= nil and host.now() - salt_at < SALT_TTL_MS then return salt end
-  salt = fetch_salt()
-  salt_at = host.now()
-  return salt
+  local now = host.now()
+  if salt ~= nil and now - salt_at < SALT_TTL_MS then return salt end
+  if salt == nil then
+    local saved, saved_at = load_persisted_salt()
+    if saved ~= nil then
+      salt = saved
+      salt_at = saved_at
+      return salt
+    end
+  end
+  local fresh = fetch_salt()
+  save_salt(fresh, host.now())
+  return fresh
 end
 
 function M.invalidate()
   salt = nil
   salt_at = 0
+  host.storage_set(SALT_STORAGE_KEY, nil)
 end
+
+store.on_cache_clear(M.invalidate)
 
 -- Returns the signed query string (without a leading '?').
 -- `params` is a flat table of scalar values. Every WBI endpoint expects a `wts`

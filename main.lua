@@ -1,27 +1,27 @@
--- 哔哩哔哩 provider for Lazer's isolated Lua plugin runtime (v2.0.210).
+-- 哔哩哔哩 provider for Lazer's isolated Lua plugin runtime (v2.1.300).
 --
 -- Layout:
---   main.lua           operation table, error mapping, media rules
+--   main.lua           operation table, error mapping, media rules, pages/settings
 --   bili/util.lua      pure text/table helpers (no pattern classes, no string length operator)
 --   bili/errors.lua    kind -> host status mapping
---   bili/store.lua     persisted cookie + in-memory session, QR state, cache resets
+--   bili/store.lua     persisted cookie/prefs + in-memory session, QR state, cache resets
 --   bili/http.lua      host.http wrapper: UA/Referer, cookies, redirects, code mapping
 --   bili/wbi.lua       WBI salt cache (TTL) and request signing
 --   bili/pager.lua     remote paging + local slicing
 --   bili/models.lua    response -> client model mapping
 --   bili/auth.lua      session, QR / Cookie login, logout
---   bili/catalog.lua   search, detail, playlists, discovery, comments
---   bili/stream.lua    playurl -> audio choice + Referer headers
---   bili/lyrics.lua    B站 ai-zh 字幕主源 -> lines[], lrclib 增强兜底
---
--- Only the 14 host APIs present in v2.0.210 are used.
+--   bili/catalog.lua   search, detail, playlists, discovery, radio, comments, info page
+--   bili/stream.lua    playurl -> audio choice + backupUrl rotation + Referer headers
+--   bili/lyrics.lua    B站 ai-zh 字幕 / lrclib 双源（支持插件设置切换优先级）
 local auth = require("bili.auth")
 local catalog = require("bili.catalog")
 local errors = require("bili.errors")
+local http = require("bili.http")
+local store = require("bili.store")
 
 local CAPABILITIES = {
-  "search", "playlists", "favorites", "lyrics",
-  "homeFeed", "charts", "recommendations", "comments",
+  "search", "playlists", "editPlaylists", "favorites", "lyrics",
+  "homeFeed", "charts", "recommendations", "radio", "comments",
   "album", "albumSongs",
   -- Declared only because `albums` is implemented below. platform_catalog.dart
   -- calls gateway.albums() inside a Future.wait when this is set, so a
@@ -31,11 +31,59 @@ local CAPABILITIES = {
 
 local MEDIA = {
   { host = "*.hdslb.com", fallbackHosts = { "i0.hdslb.com", "i1.hdslb.com", "i2.hdslb.com" } },
+  -- Default anti-hotlink headers for Bilibili audio CDNs (A2). Both domains are
+  -- already declared in manifest.json permissions.network and serve as fallback
+  -- if MediaRequestRules._streams LRU evicts a URL or on cold queue restore.
+  { host = "*.bilivideo.com", headers = { ["Referer"] = http.WEB, ["User-Agent"] = http.UA } },
+  { host = "*.bilivideo.cn", headers = { ["Referer"] = http.WEB, ["User-Agent"] = http.UA } },
 }
 
+local PAGES = {
+  {
+    id = "bili_info",
+    title = "B站视频信息",
+    subtitle = "查看当前播放视频的 BV 号、UP 主、分 P 与完整简介",
+    icon = "info",
+    nowPlaying = true,
+    elements = {
+      { id = "refresh", type = "button", title = "读取当前播放视频信息", icon = "play" },
+      { id = "copy_url", type = "copy_text", title = "复制 B 站视频链接", icon = "info" },
+      { id = "copy_bvid", type = "copy_text", title = "复制 BV 号", icon = "info" },
+      { id = "summary", type = "text", text = "点击上方按钮读取当前正在播放的 B 站视频信息。" },
+      { id = "desc", type = "text", text = "" },
+    },
+  },
+}
+
+local function register_settings()
+  if type(host.add_setting) ~= "function" then return end
+  local ok_pref, saved_pref = pcall(host.add_setting, {
+    id = "lyrics_source",
+    type = "select",
+    title = "歌词源优先级",
+    subtitle = "默认优先使用 B 站站内字幕，听纯歌或外语歌可切换 LRCLIB 优先",
+    options = {
+      { value = "auto", label = "B站字幕优先（默认）" },
+      { value = "lrclib_first", label = "LRCLIB 音乐歌词优先" },
+    },
+    default = store.lyrics_source(),
+  })
+  if ok_pref and (saved_pref == "auto" or saved_pref == "lrclib_first") then
+    store.set_lyrics_source(saved_pref)
+  end
+  pcall(host.add_setting, {
+    id = "clear_cache",
+    type = "action",
+    title = "清理 B 站插件缓存",
+    subtitle = "清空视频详情、封面、WBI 签名与播放地址缓存（保留登录态）",
+  })
+end
+
 local function describe()
+  register_settings()
   return {
     media = MEDIA,
+    pages = PAGES,
     providers = {
       {
         id = "bilibili",
@@ -70,7 +118,7 @@ local operations = {
   favorites = function(args) return catalog.favorites(args.limit, args.offset) end,
   setFavorite = function(args) return catalog.set_favorite(args.id, args.favorite) end,
   -- Playlist writes. removeFromPlaylist is deliberately absent: the host sends
-  -- POSITIONS (lua_music_gateway.dart:468-474) while fav/resource/deal wants
+  -- POSITIONS (lua_music_gateway.dart:475-479) while fav/resource/deal wants
   -- aids, and the position only matches our paging cursor by coincidence —
   -- mapping them wrongly deletes the wrong track. The 501 is the honest answer.
   addToPlaylist = function(args) return catalog.add_to_playlist(args.playlist, args.songs) end,
@@ -83,7 +131,31 @@ local operations = {
   albums = function(args) return catalog.albums(args.limit, args.offset) end,
   charts = function() return catalog.charts() end,
   recommendations = function(args) return catalog.recommendations(args.limit, args.seed) end,
+  radio = function(args) return catalog.radio(args.kind, args.seed, args.playlist, args.limit) end,
   comments = function(args) return catalog.comments(args.id, args.limit, args.offset) end,
+
+  page_event = function(args)
+    if args.page == "bili_info" and args.id == "refresh" then
+      return catalog.info_page_refresh()
+    end
+    return true
+  end,
+  page_copy = function(args)
+    if args.page == "bili_info" then
+      return catalog.info_page_copy(args.id)
+    end
+    errors.throw("notfound")
+  end,
+  setting_changed = function(args)
+    if args.id == "lyrics_source" then
+      store.set_lyrics_source(args.value)
+      return true
+    elseif args.id == "clear_cache" then
+      store.clear_caches()
+      return true
+    end
+    return true
+  end,
 }
 
 local function dispatch(operation, args)

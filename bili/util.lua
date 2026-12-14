@@ -5,12 +5,25 @@
 -- string.sub, and uses string.len.
 local M = {}
 
+local sfind = string.find
+local sgsub = string.gsub
+local ssub = string.sub
+local sbyte = string.byte
+local slen = string.len
+local slower = string.lower
+local mfloor = math.floor
+local tconcat = table.concat
+local type = type
+local tostring = tostring
+local tonumber = tonumber
+
 function M.text(value)
   if value == nil then return "" end
   local kind = type(value)
   if kind == "string" then return value end
   if kind == "number" then
-    if math.floor(value) == value then return tostring(math.floor(value)) end
+    local f = mfloor(value)
+    if f == value then return tostring(f) end
     return tostring(value)
   end
   if kind == "boolean" then return value and "true" or "false" end
@@ -18,14 +31,14 @@ function M.text(value)
 end
 
 function M.number(value, fallback)
+  local kind = type(value)
+  if kind == "number" then return mfloor(value) end
   local result = fallback
   if result == nil then result = 0 end
-  local kind = type(value)
-  if kind == "number" then return math.floor(value) end
   if kind ~= "string" then return result end
   local parsed = tonumber(value)
   if parsed == nil then return result end
-  return math.floor(parsed)
+  return mfloor(parsed)
 end
 
 -- `nil` when the value is not a number at all. M.number cannot express that:
@@ -34,11 +47,11 @@ end
 function M.opt_number(value)
   if value == nil then return nil end
   local kind = type(value)
-  if kind == "number" then return math.floor(value) end
+  if kind == "number" then return mfloor(value) end
   if kind ~= "string" then return nil end
   local parsed = tonumber(value)
   if parsed == nil then return nil end
-  return math.floor(parsed)
+  return mfloor(parsed)
 end
 
 function M.list(value)
@@ -58,12 +71,17 @@ function M.field(value, ...)
 end
 
 function M.trim(value)
-  local source = M.text(value)
+  local source = type(value) == "string" and value or M.text(value)
+  local b1 = sbyte(source, 1)
+  if b1 == nil then return "" end
+  local last = slen(source)
+  local b2 = sbyte(source, last)
+  if b1 > 32 and b2 > 32 then return source end
   local first = 1
-  local last = string.len(source)
-  while first <= last and string.byte(source, first) <= 32 do first = first + 1 end
-  while last >= first and string.byte(source, last) <= 32 do last = last - 1 end
-  return string.sub(source, first, last)
+  while first <= last and sbyte(source, first) <= 32 do first = first + 1 end
+  while last >= first and sbyte(source, last) <= 32 do last = last - 1 end
+  if first > last then return "" end
+  return ssub(source, first, last)
 end
 
 -- `//i0.hdslb.com/x.jpg` and `http://...` -> `https://...`.
@@ -71,8 +89,9 @@ function M.https(value)
   if type(value) ~= "string" then return nil end
   local url = M.trim(value)
   if url == "" then return nil end
-  if string.sub(url, 1, 2) == "//" then return "https:" .. url end
-  if string.sub(url, 1, 7) == "http://" then return "https://" .. string.sub(url, 8) end
+  local b1 = sbyte(url, 1)
+  if b1 == 47 and sbyte(url, 2) == 47 then return "https:" .. url end
+  if b1 == 104 and ssub(url, 1, 7) == "http://" then return "https://" .. ssub(url, 8) end
   return url
 end
 
@@ -96,33 +115,27 @@ end
 -- scan's output IS `source`, and with no '&' all five replacements are the
 -- identity.
 function M.clean_title(value)
-  local source = M.text(value)
-  if string.find(source, "<", 1, true) == nil and
-     string.find(source, "&", 1, true) == nil then
+  local source = type(value) == "string" and value or M.text(value)
+  local has_tag = sfind(source, "<", 1, true) ~= nil
+  local has_ent = sfind(source, "&", 1, true) ~= nil
+  if not has_tag and not has_ent then
     return M.trim(source)
   end
-  local out = {}
-  local index = 1
-  local length = string.len(source)
-  local skip = false
-  while index <= length do
-    local ch = string.sub(source, index, index)
-    if skip then
-      if ch == ">" then skip = false end
-    elseif ch == "<" then
-      skip = true
-    else
-      out[#out + 1] = ch
-    end
-    index = index + 1
+  local cleaned = source
+  if has_tag then
+    cleaned = sgsub(cleaned, "<[^>]*>", "")
+    -- Unclosed trailing `<...` (matches the previous skip-to-end semantics).
+    local stray = sfind(cleaned, "<", 1, true)
+    if stray ~= nil then cleaned = ssub(cleaned, 1, stray - 1) end
   end
-  local cleaned = table.concat(out)
-  -- Decode the common entities BiliMusic's clean_html handles.
-  cleaned = M.replace(cleaned, "&amp;", "&")
-  cleaned = M.replace(cleaned, "&lt;", "<")
-  cleaned = M.replace(cleaned, "&gt;", ">")
-  cleaned = M.replace(cleaned, "&quot;", "\"")
-  cleaned = M.replace(cleaned, "&#39;", "'")
+  if has_ent and sfind(cleaned, "&", 1, true) ~= nil then
+    -- Decode the common entities BiliMusic's clean_html handles.
+    cleaned = sgsub(cleaned, "&amp;", "&")
+    cleaned = sgsub(cleaned, "&lt;", "<")
+    cleaned = sgsub(cleaned, "&gt;", ">")
+    cleaned = sgsub(cleaned, "&quot;", "\"")
+    cleaned = sgsub(cleaned, "&#39;", "'")
+  end
   return M.trim(cleaned)
 end
 
@@ -193,14 +206,28 @@ local function glyph_cols(source, index)
 end
 
 -- Display columns of a whole string.
+-- Batch-reads all code points with one `string.byte(s, 1, total)` call so the
+-- inner loop stays 100% synchronous in lua_dardo_plus (zero per-char await).
 function M.columns(text)
-  local source = M.text(text)
-  local total = string.len(source)
+  local source = type(text) == "string" and text or M.text(text)
+  local total = slen(source)
+  if total == 0 then return 0 end
+  local cps = { sbyte(source, 1, total) }
   local width = 0
-  local index = 1
-  while index <= total do
-    width = width + glyph_cols(source, index)
-    index = index + 1
+  for index = 1, total do
+    local cp = cps[index]
+    if cp >= 11904 and cp <= 42191 then
+      width = width + 2
+    elseif cp < 4352 then
+      width = width + 1
+    elseif cp <= 4447 or (cp >= 44032 and cp <= 55203) or
+           (cp >= 63744 and cp <= 64255) or (cp >= 65072 and cp <= 65135) or
+           (cp >= 65280 and cp <= 65376) or (cp >= 65504 and cp <= 65510) or
+           (cp >= 127744 and cp <= 129791) then
+      width = width + 2
+    else
+      width = width + 1
+    end
   end
   return width
 end
@@ -208,23 +235,39 @@ end
 -- `text` clipped to `limit` display columns, with a trailing ellipsis when it
 -- was actually shortened. Returns `text` untouched when it already fits.
 --
--- One `string.sub` per character: the runtime already slices by character, so
+-- One `string.sub` per clip: the runtime already slices by character, so
 -- there is no multi-byte boundary to preserve and no cursor to advance by hand.
 function M.clip(text, limit)
-  local source = M.text(text)
+  local source = type(text) == "string" and text or M.text(text)
   local max = M.number(limit, 0)
   if max <= 0 then return source end
-  local total = string.len(source)
+  local total = slen(source)
+  -- Even if every glyph were wide (2 cols), the whole string fits.
+  if total * 2 <= max then return source end
+  local cps = { sbyte(source, 1, total) }
   local width = 0
   local index = 1
   while index <= total do
-    local cols = glyph_cols(source, index)
+    local cp = cps[index]
+    local cols
+    if cp >= 11904 and cp <= 42191 then
+      cols = 2
+    elseif cp < 4352 then
+      cols = 1
+    elseif cp <= 4447 or (cp >= 44032 and cp <= 55203) or
+           (cp >= 63744 and cp <= 64255) or (cp >= 65072 and cp <= 65135) or
+           (cp >= 65280 and cp <= 65376) or (cp >= 65504 and cp <= 65510) or
+           (cp >= 127744 and cp <= 129791) then
+      cols = 2
+    else
+      cols = 1
+    end
     if width + cols > max then break end
     width = width + cols
     index = index + 1
   end
   if index > total then return source end
-  local kept = M.trim(string.sub(source, 1, index - 1))
+  local kept = M.trim(ssub(source, 1, index - 1))
   if kept == "" then return ELLIPSIS end
   return kept .. ELLIPSIS
 end
@@ -268,31 +311,43 @@ end
 local DAY_MS = 86400000
 
 function M.parse_duration(value)
-  if type(value) == "number" then
-    local ms = math.floor(value * 1000)
+  local kind = type(value)
+  if kind == "number" then
+    local ms = mfloor(value * 1000)
     if ms > DAY_MS then ms = DAY_MS end
     return ms
   end
-  if type(value) ~= "string" then return 0 end
-  local text = M.trim(value)
-  if text == "" then return 0 end
-  local total = 0
-  local start = 1
-  while true do
-    local colon = string.find(text, ":", start, true)
-    local part
-    if colon == nil then
-      part = string.sub(text, start)
-    else
-      part = string.sub(text, start, colon - 1)
-    end
-    local piece = tonumber(M.trim(part))
-    if piece == nil or piece < 0 then piece = 0 end
-    total = total * 60 + piece
-    if colon == nil then break end
-    start = colon + 1
+  if kind ~= "string" or value == "" then return 0 end
+  local c1 = sfind(value, ":", 1, true)
+  if c1 == nil then
+    local n = tonumber(value)
+    if n == nil or n < 0 then return 0 end
+    local ms = mfloor(n * 1000)
+    if ms > DAY_MS then ms = DAY_MS end
+    return ms
   end
-  local ms = math.floor(total * 1000)
+  local c2 = sfind(value, ":", c1 + 1, true)
+  local total
+  if c2 == nil then
+    local m = tonumber(ssub(value, 1, c1 - 1))
+    local s = tonumber(ssub(value, c1 + 1))
+    if m == nil or m < 0 then m = 0 end
+    if s == nil or s < 0 then s = 0 end
+    total = m * 60 + s
+  else
+    total = 0
+    local start = 1
+    while true do
+      local colon = sfind(value, ":", start, true)
+      local part = colon == nil and ssub(value, start) or ssub(value, start, colon - 1)
+      local piece = tonumber(part)
+      if piece == nil or piece < 0 then piece = 0 end
+      total = total * 60 + piece
+      if colon == nil then break end
+      start = colon + 1
+    end
+  end
+  local ms = mfloor(total * 1000)
   if ms > DAY_MS then ms = DAY_MS end
   return ms
 end
